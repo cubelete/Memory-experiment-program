@@ -30,7 +30,7 @@ CONFIG = {
             "Hiragino Sans GB",
             "PingFang SC",
         ],
-        "word_pt": 150,       # 记忆词 / 再认词字号
+        "word_pt": 200,       # 记忆词 / 再认词字号
         "instruction_pt": 32, # 指导语字号
         "hint_pt": 26,        # 屏幕下方小提示
         # 1 磅约等于 1 个逻辑像素（Retina 屏由程序自动换算），一般不用改；
