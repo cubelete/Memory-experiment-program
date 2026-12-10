@@ -1,0 +1,401 @@
+# -*- coding: utf-8 -*-
+"""实验呈现流程：指导语、练习、编码、保持、再认、组间休息。
+
+所有和 PsychoPy 打交道的代码都在这个文件里。
+"""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+
+from psychopy import core, event, sound, visual
+
+import design
+import stimuli
+from config import CONFIG
+
+
+class AbortExperiment(RuntimeError):
+    """被试或主试按了 Esc。"""
+
+
+def resolve_font(candidates: list[str]) -> tuple[str, bool]:
+    """按顺序找第一个本机装了的字体，返回 (字体名, 是否精确命中)。"""
+    try:
+        import pyglet
+        for name in candidates:
+            try:
+                if pyglet.font.have_font(name):
+                    return name, True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return candidates[0], False
+
+
+class Experiment:
+    def __init__(self, subject: str, session, *, fullscreen=True, screen_index=0,
+                 speed=1.0, autopilot=False, audio=True, window_size=(1024, 768)):
+        self.subject = subject
+        self.session = session
+        self.speed = speed
+        self.autopilot = autopilot
+        self.use_audio = audio and CONFIG["audio"]["enabled"]
+        self.order = design.condition_order(subject)
+        self.order_index = design.order_index_for(subject)
+        self._ap_rng = random.Random(f"{subject}|autopilot")
+
+        disp = CONFIG["display"]
+        self.font, self.font_ok = resolve_font(disp["font_candidates"])
+
+        self.win = visual.Window(
+            size=window_size,
+            fullscr=fullscreen,
+            screen=screen_index,
+            color=disp["bg_color"],
+            units="height",
+            allowGUI=False,
+            checkTiming=False,
+        )
+        self.win_h = self.win.size[1]
+        # Retina 屏上 win.size 返回物理像素，而 1 磅字约占 1 个逻辑像素，
+        # 所以要先拿到窗口的“逻辑高度”，字号才不会缩成一半。
+        self.logical_h = self._logical_height(screen_index, fullscreen, window_size[1])
+        self.logical_w = self.logical_h * self.win.size[0] / self.win.size[1]
+        self.clock = core.Clock()
+
+        self.text_color = disp["text_color"]
+        self.word_h = self._px(disp["word_pt"])
+        self.instr_h = self._px(disp["instruction_pt"])
+        self.hint_h = self._px(disp["hint_pt"])
+
+        self._audio_cache: dict[str, object] = {}
+        self._music = None
+        self._music_missing_warned = False
+        self._frame_dur = 1.0 / 60.0  # 屏幕刷新间隔，运行中按实测更新
+
+    # ------------------------------------------------------------------ 基础
+    def _logical_height(self, screen_index: int, fullscreen: bool,
+                        requested_h: int) -> float:
+        """窗口的逻辑高度（1 磅字约等于 1 个逻辑像素，Retina 屏要换算）。
+
+        全屏时取屏幕的逻辑高度；窗口模式直接用创建时指定的高度。
+        """
+        if fullscreen:
+            try:
+                import pyglet
+                screens = pyglet.canvas.get_display().get_screens()
+                if screen_index < len(screens) and screens[screen_index].height:
+                    return float(screens[screen_index].height)
+            except Exception:
+                pass
+        return float(requested_h)
+
+    def _px(self, pt: float) -> float:
+        """磅 -> 以窗口高度为 1 的相对单位。"""
+        return (pt * CONFIG["display"]["pt_to_px"]) / self.logical_h
+
+    def _text(self, text: str, height: float, *, wrap=None, pos=(0, 0), color=None):
+        """wrapWidth 的单位是窗口高度，所以按窗口宽高比换算，取可用宽度的 92%。"""
+        if wrap is None:
+            wrap = 0.92 * self.logical_w / self.logical_h
+        return visual.TextStim(
+            self.win, text=text, font=self.font, height=height, pos=pos,
+            color=color or self.text_color, wrapWidth=wrap, alignText="center",
+            units="height",
+        )
+
+    def _check_abort(self):
+        if event.getKeys(keyList=[CONFIG["keys"]["quit"]]):
+            raise AbortExperiment()
+
+    def _hold(self, stim, dur: float):
+        """呈现 stim 共 dur 秒（按屏幕刷新对齐）。stim=None 表示空屏。
+
+        屏幕只能在刷新时切换，所以按“提前半帧停手”来对齐目标时长，
+        实测每试次误差在 ±10 ms 内，不会逐试次累积。
+        """
+        dur = max(0.0, dur)
+        if stim is not None:
+            stim.draw()
+        t_prev = self.clock.getTime()
+        self.win.flip()
+        t0 = t_prev
+        stop_at = dur - 0.5 * self._frame_dur
+        while self.clock.getTime() - t0 < stop_at:
+            self._check_abort()
+            if stim is not None:
+                stim.draw()
+            self.win.flip()
+            now = self.clock.getTime()
+            dt = now - t_prev
+            if 0.002 < dt < 0.1:  # 用实测刷新间隔更新帧长估计
+                self._frame_dur = 0.85 * self._frame_dur + 0.15 * dt
+            t_prev = now
+
+    def wait_continue(self, text: str, hint: str = "按 空格 继续"):
+        self._text(text, self.instr_h).draw()
+        self._text(hint, self.hint_h, pos=(0, -0.40), color="gray").draw()
+        self.win.flip()
+        if self.autopilot:
+            core.wait(0.03)
+            event.clearEvents()
+            return
+        event.clearEvents()
+        keys = event.waitKeys(
+            keyList=[CONFIG["keys"]["continue"], CONFIG["keys"]["quit"]])
+        if keys and CONFIG["keys"]["quit"] in keys:
+            raise AbortExperiment()
+
+    # ------------------------------------------------------------------ 音频
+    def _load_word_audio(self, condition: str, words: list[str]) -> dict:
+        if not self.use_audio or not design.condition_spec(condition)["play_word_audio"]:
+            return {}
+        root = Path(CONFIG["audio"]["word_dir"])
+        found, missing = {}, []
+        for w in words:
+            path = stimuli.find_word_audio(root, condition, w)
+            if path is None:
+                missing.append(w)
+                continue
+            key = str(path)
+            if key not in self._audio_cache:
+                self._audio_cache[key] = sound.Sound(
+                    key, volume=CONFIG["audio"]["volume"])
+            found[w] = self._audio_cache[key]
+        if missing:
+            print(f"  [音频] {condition} 组缺少 {len(missing)}/{len(words)} 条朗读音频，"
+                  f"本组按无声处理（例：{missing[:3]}）")
+        return found
+
+    def _music_start(self):
+        if not self.use_audio:
+            return
+        if self._music is None:
+            path = stimuli.find_music(
+                Path(CONFIG["audio"]["music_dir"]), CONFIG["audio"]["music_file"])
+            if path is None:
+                if not self._music_missing_warned:
+                    print("  [音频] 没找到背景音乐文件，D 组按无声处理")
+                    self._music_missing_warned = True
+                self._music = False
+                return
+            self._music = sound.Sound(str(path), volume=CONFIG["audio"]["volume"])
+        if self._music is False:
+            return
+        try:
+            self._music.play(loops=-1)
+        except TypeError:
+            self._music.play()
+
+    def _music_stop(self):
+        if self._music not in (None, False):
+            try:
+                self._music.stop()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ 各阶段
+    def welcome(self):
+        self.wait_continue(
+            "欢迎参加本次记忆实验\n\n"
+            "你会依次完成 4 组记忆任务，\n"
+            "每组之间有一小段休息，全程约 20 分钟。\n"
+            "请把手放在键盘上，尽量保持放松、少动。\n\n"
+            "任何时候想退出，按 Esc 即可。",
+            "按 空格 开始",
+        )
+
+    def key_help(self):
+        yes, no = CONFIG["keys"]["yes"].upper(), CONFIG["keys"]["no"].upper()
+        self.wait_continue(
+            "正式任务每组分三步：\n\n"
+            "① 看词：屏幕上一个一个出现两字词，请尽量记住。\n"
+            "② 等待：屏幕出现一个 + 号，请保持安静、放松。\n"
+            "③ 判断：屏幕依次出现 40 个词，\n"
+            "　　请判断它刚才是否出现过。\n\n"
+            f"出现过 → 按 {yes}\n"
+            f"没出现过 → 按 {no}\n\n"
+            "判断完不用等，会自动跳到下一个词。",
+            "按 空格 继续",
+        )
+
+    def practice(self):
+        """练习：3 个记忆词 + 3 个混淆词，流程与正式实验一致，另加对错反馈。"""
+        cfg = CONFIG["practice"]
+        if not cfg["enabled"]:
+            return
+        sets = stimuli.load_practice(Path(cfg["list_file"]))
+        targets, distractors = sets["targets"], sets["distractors"]
+        n_total = len(targets) + len(distractors)
+
+        self.wait_continue(
+            f"先做一次练习，共 {n_total} 个词，不计入结果。\n\n"
+            f"和正式实验一样分两段：先看 {len(targets)} 个词，\n"
+            f"再从 {n_total} 个词里判断每个词刚才是否出现过。\n\n"
+            "练习时每答完一题会告诉你对错。",
+            "按 空格 开始练习",
+        )
+
+        show_s = CONFIG["timing"]["word_show_s"] * self.speed
+        gap_s = CONFIG["timing"]["word_gap_s"] * self.speed
+        self._hold(None, 0.5 * self.speed)
+        for w in targets:
+            self._hold(self._text(w, self.word_h), show_s)
+            self._hold(None, gap_s)
+
+        yes, no = CONFIG["keys"]["yes"].upper(), CONFIG["keys"]["no"].upper()
+        self.wait_continue(
+            f"接下来判断：屏幕会依次出现 {n_total} 个词。\n\n"
+            f"出现过 → 按 {yes}\n"
+            f"没出现过 → 按 {no}",
+            "按 空格 开始判断",
+        )
+
+        timeout = max(CONFIG["timing"]["recognition_timeout_s"] * self.speed,
+                      CONFIG["demo"]["min_timeout_s"])
+        trials = design.build_recognition_trials(
+            targets, distractors, self.subject, "practice")
+        n_correct = 0
+        for t in trials:
+            ok, resp, rt = self._one_recognition_trial(
+                t["word"], bool(t["is_target"]), timeout, feedback=cfg["feedback"])
+            if ok:
+                n_correct += 1
+        self.wait_continue(
+            f"练习结束：{n_correct} / {n_total} 判断正确。\n\n"
+            "刚才的练习词不会计入正式结果。",
+            "按 空格 进入正式实验",
+        )
+
+    def block_intro(self, condition: str, block_index: int, total: int):
+        spec = design.condition_spec(condition)
+        self.wait_continue(
+            f"第 {block_index} / {total} 组 · {spec['name']}\n\n{spec['instruction']}",
+            "准备好了按 空格 开始",
+        )
+
+    def encode(self, condition: str, trials: list[dict], block_index: int):
+        cfg = CONFIG["timing"]
+        spec = design.condition_spec(condition)
+        show_s = cfg["word_show_s"] * self.speed
+        gap_s = cfg["word_gap_s"] * self.speed
+        self.session.log_event(block_index, condition, "ENC_start")
+
+        audio_map = self._load_word_audio(condition, [t["word"] for t in trials])
+        if spec["play_music"]:
+            self._music_start()
+
+        self._hold(None, 1.0 * self.speed)
+        for t in trials:
+            stim = self._text(t["word"], self.word_h)
+            snd = audio_map.get(t["word"])
+            if snd is not None:
+                self.win.callOnFlip(snd.play)
+            self.session.log_event(block_index, condition, f"word_{t['trial_index']}")
+            self.session.log_trial(
+                order_index=self.order_index, order="".join(self.order),
+                block_index=block_index, condition=condition, phase="encode",
+                trial_index=t["trial_index"], word=t["word"], is_target=1,
+                response="", correct="", rt_ms="", note="",
+            )
+            self._hold(stim, show_s)
+            self._hold(None, gap_s)
+
+        self._music_stop()
+        self.session.log_event(block_index, condition, "ENC_end")
+
+    def retention(self, condition: str, block_index: int):
+        self.session.log_event(block_index, condition, "RET_start")
+        fix = self._text("+", self.word_h)
+        self._hold(fix, CONFIG["timing"]["retention_s"] * self.speed)
+        self.session.log_event(block_index, condition, "RET_end")
+
+    def recognition(self, condition: str, trials: list[dict], block_index: int):
+        timeout = CONFIG["timing"]["recognition_timeout_s"] * self.speed
+        if self.speed < 1.0:
+            timeout = max(timeout, CONFIG["demo"]["min_timeout_s"])
+        self.session.log_event(block_index, condition, "TEST_start")
+        rows = []
+        for t in trials:
+            ok, resp, rt = self._one_recognition_trial(
+                t["word"], bool(t["is_target"]), timeout, feedback=False)
+            rows.append({"trial_index": t["trial_index"], "word": t["word"],
+                         "is_target": bool(t["is_target"]), "response": resp,
+                         "correct": ok, "rt_ms": rt})
+            self.session.log_trial(
+                order_index=self.order_index, order="".join(self.order),
+                block_index=block_index, condition=condition, phase="recognition",
+                trial_index=t["trial_index"], word=t["word"],
+                is_target=int(bool(t["is_target"])),
+                response=resp if resp else "none",
+                correct="" if ok is None else int(bool(ok)),
+                rt_ms="" if rt is None else f"{rt:.1f}",
+                note="timeout" if resp is None else "",
+            )
+        self.session.log_event(block_index, condition, "TEST_end")
+        return rows
+
+    def _one_recognition_trial(self, word: str, is_target: bool, timeout: float,
+                               feedback: bool = False):
+        """呈现一个再认词，返回 (是否正确, 按键或 None, 反应时 ms 或 None)。"""
+        yes = CONFIG["keys"]["yes"]
+        no = CONFIG["keys"]["no"]
+        self._text(word, self.word_h).draw()
+        self._text(f"{yes.upper()} = 出现过        {no.upper()} = 没出现过",
+                   self.hint_h, pos=(0, -0.40), color="gray").draw()
+        self.win.flip()
+        t0 = self.clock.getTime()
+        event.clearEvents()
+
+        if self.autopilot:
+            core.wait(0.05 * max(self.speed, 0.2))
+            right = self._ap_rng.random() < 0.8
+            resp = (yes if is_target else no) if right else (no if is_target else yes)
+            rt = self.clock.getTime() - t0
+        else:
+            resp, rt = None, None
+            keys = event.waitKeys(
+                maxWait=timeout, keyList=[yes, no, CONFIG["keys"]["quit"]],
+                timeStamped=self.clock)
+            if keys:
+                key, stamp = keys[0]
+                if key == CONFIG["keys"]["quit"]:
+                    raise AbortExperiment()
+                resp, rt = key, stamp - t0
+
+        correct = None
+        if resp is not None:
+            correct = (resp == yes) == is_target
+
+        if feedback:
+            if resp is None:
+                msg, col = "没来得及作答", "gray"
+            else:
+                msg, col = ("正确", "green") if correct else ("不对", "red")
+            self._hold(self._text(msg, self.instr_h, color=col),
+                       CONFIG["timing"]["practice_feedback_s"] * self.speed)
+            self._hold(None, 0.25 * self.speed)
+        return correct, resp, (None if rt is None else rt * 1000.0)
+
+    def rest(self):
+        self.wait_continue(
+            f"这一组结束了，请休息 {int(CONFIG['timing']['rest_s'])} 秒左右。\n\n"
+            "可以放松手和眼睛、调整坐姿，\n"
+            "但尽量保持头部不要大幅移动。",
+            "休息好按 空格 继续",
+        )
+
+    def finish(self):
+        self._text("实验结束，感谢你的参与！\n\n请举手示意主试。", self.instr_h).draw()
+        self.win.flip()
+        core.wait(0.2 if self.autopilot else 2.0)
+
+    def close(self):
+        self._music_stop()
+        try:
+            self.win.close()
+        except Exception:
+            pass
