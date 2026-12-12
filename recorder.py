@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 TRIAL_FIELDS = [
-    "subject", "order_index", "order", "block_index", "condition",
+    "subject", "order_index", "order", "block_index", "condition", "word_list",
     "phase", "trial_index", "word", "is_target", "response", "correct",
     "rt_ms", "t_rel_s", "t_abs", "note",
 ]
@@ -18,13 +18,18 @@ EVENT_FIELDS = ["subject", "block_index", "condition", "event", "t_rel_s", "t_ab
 
 
 class Session:
-    """一个被试的一次实验，产出 3 个文件：trials / events / meta。"""
+    """一名被试的一次运行（一组），产出 3 个文件：trials / events / meta。
 
-    def __init__(self, data_dir: Path, subject: str, meta: dict):
+    tag 会插在文件名里（例如传组别 "C" → S01_C_20261212_191500_trials.csv），
+    这样同一被试跑四组时，四个批次的文件一眼能区分开。
+    """
+
+    def __init__(self, data_dir: Path, subject: str, meta: dict, tag: str = ""):
         self.subject = subject
         self.dir = Path(data_dir) / subject
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.stem = f"{self.subject}_{time.strftime('%Y%m%d_%H%M%S')}"
+        stamp = time.strftime('%Y%m%d_%H%M%S')
+        self.stem = f"{self.subject}_{tag}_{stamp}" if tag else f"{self.subject}_{stamp}"
         self.trials_path = self.dir / f"{self.stem}_trials.csv"
         self.events_path = self.dir / f"{self.stem}_events.csv"
         self.meta_path = self.dir / f"{self.stem}_meta.json"

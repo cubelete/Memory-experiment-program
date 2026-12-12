@@ -1,5 +1,0 @@
-﻿condition,name,hits,n_target,false_alarms,n_distractor,no_response,hit_rate,fa_rate,dprime
-A,只看,11,20,4,20,0,0.550,0.200,0.911
-B,看+听,19,20,5,20,0,0.950,0.250,2.103
-C,看+朗读,17,20,4,20,0,0.850,0.200,1.759
-D,看+听无关音乐,17,20,5,20,0,0.850,0.250,1.605

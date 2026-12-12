@@ -1,0 +1,2 @@
+﻿condition,name,word_list,hits,n_target,false_alarms,n_distractor,no_response,hit_rate,fa_rate,dprime
+A,只看,A,19,20,3,20,0,0.950,0.150,2.433

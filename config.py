@@ -13,6 +13,7 @@ CONFIG = {
         "orders": ["ABCD", "BCDA", "CDAB", "DABC"],
         "conditions": ["A", "B", "C", "D"],
         # 编码词呈现顺序是否随机（每位被试不同）。False = 按词表序号固定顺序
+        # 随机只打乱呈现次序，音频按“词”查找，所以不会配错音
         "shuffle_encode": True,
     },
 
@@ -45,7 +46,6 @@ CONFIG = {
         "retention_s": 60.0,       # 保持期 60 s
         "recognition_timeout_s": 5.0,  # 再认单试次上限 5 s，超时记为未反应
         "practice_feedback_s": 0.6,    # 练习阶段的对错反馈时长
-        "rest_s": 45.0,            # 组间休息
     },
 
     # ---------- 按键 ----------
@@ -68,7 +68,7 @@ CONFIG = {
     "audio": {
         "enabled": True,
         "volume": 0.6,                 # 60%
-        "word_dir": "stimuli/audio/words",   # A/篮子.wav 或 篮子.wav
+        "word_dir": "stimuli/audio/words",   # 按词表分组：A/篮子.wav，或全部平铺
         "music_dir": "stimuli/audio/music",  # 第一个音频文件循环播放
         "music_file": "",              # 指定文件名则忽略目录扫描
     },

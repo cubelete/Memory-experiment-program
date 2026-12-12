@@ -1,14 +1,13 @@
 {
-  "mode": "demo",
-  "blocks": [
-    "A",
-    "B",
-    "C",
-    "D"
-  ],
+  "mode": "single-group",
+  "condition": "B",
+  "condition_name": "看+听",
+  "word_list": "A",
   "latin_order": "ABCD",
+  "list_order": "ABCD",
   "order_index": 0,
   "speed": 0.02,
+  "practice_done": true,
   "practice_words": {
     "targets": [
       "台灯",
@@ -21,7 +20,7 @@
       "缆绳"
     ]
   },
-  "audio_enabled": false,
+  "audio_enabled": true,
   "config": {
     "design": {
       "subjects_per_order": 8,
@@ -51,7 +50,7 @@
         "Hiragino Sans GB",
         "PingFang SC"
       ],
-      "word_pt": 150,
+      "word_pt": 200,
       "instruction_pt": 32,
       "hint_pt": 26,
       "pt_to_px": 1.0
@@ -61,8 +60,7 @@
       "word_gap_s": 1.0,
       "retention_s": 60.0,
       "recognition_timeout_s": 5.0,
-      "practice_feedback_s": 0.6,
-      "rest_s": 45.0
+      "practice_feedback_s": 0.6
     },
     "keys": {
       "yes": "f",
@@ -93,5 +91,5 @@
     }
   },
   "subject": "S99",
-  "started_at": "2026-12-10 16:04:44"
+  "started_at": "2026-12-12 21:27:35"
 }

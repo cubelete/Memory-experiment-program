@@ -15,6 +15,17 @@ import design
 import stimuli
 from config import CONFIG
 
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def asset(relative: str) -> Path:
+    """config 里的素材路径是相对程序目录的，这里统一接成绝对路径。
+
+    这样无论从哪个目录启动（双击 .command、终端、别的地方 import），都能找到素材。
+    """
+    p = Path(relative)
+    return p if p.is_absolute() else BASE_DIR / p
+
 
 class AbortExperiment(RuntimeError):
     """被试或主试按了 Esc。"""
@@ -36,9 +47,11 @@ def resolve_font(candidates: list[str]) -> tuple[str, bool]:
 
 
 class Experiment:
-    def __init__(self, subject: str, session, *, fullscreen=True, screen_index=0,
-                 speed=1.0, autopilot=False, audio=True, window_size=(1024, 768)):
+    def __init__(self, subject: str, session, *, word_list="A", fullscreen=True,
+                 screen_index=0, speed=1.0, autopilot=False, audio=True,
+                 window_size=(1024, 768)):
         self.subject = subject
+        self.word_list = word_list
         self.session = session
         self.speed = speed
         self.autopilot = autopilot
@@ -150,13 +163,12 @@ class Experiment:
             raise AbortExperiment()
 
     # ------------------------------------------------------------------ 音频
-    def _load_word_audio(self, condition: str, words: list[str]) -> dict:
-        if not self.use_audio or not design.condition_spec(condition)["play_word_audio"]:
-            return {}
-        root = Path(CONFIG["audio"]["word_dir"])
+    def _load_word_audio(self, word_list: str, words: list[str]) -> dict:
+        """按“词”加载朗读音频；音频目录也按词表分组，与实验条件无关。"""
+        root = asset(CONFIG["audio"]["word_dir"])
         found, missing = {}, []
         for w in words:
-            path = stimuli.find_word_audio(root, condition, w)
+            path = stimuli.find_word_audio(root, word_list, w)
             if path is None:
                 missing.append(w)
                 continue
@@ -166,7 +178,7 @@ class Experiment:
                     key, volume=CONFIG["audio"]["volume"])
             found[w] = self._audio_cache[key]
         if missing:
-            print(f"  [音频] {condition} 组缺少 {len(missing)}/{len(words)} 条朗读音频，"
+            print(f"  [音频] 词表 {word_list} 缺少 {len(missing)}/{len(words)} 条朗读音频，"
                   f"本组按无声处理（例：{missing[:3]}）")
         return found
 
@@ -175,7 +187,7 @@ class Experiment:
             return
         if self._music is None:
             path = stimuli.find_music(
-                Path(CONFIG["audio"]["music_dir"]), CONFIG["audio"]["music_file"])
+                asset(CONFIG["audio"]["music_dir"]), CONFIG["audio"]["music_file"])
             if path is None:
                 if not self._music_missing_warned:
                     print("  [音频] 没找到背景音乐文件，D 组按无声处理")
@@ -201,8 +213,7 @@ class Experiment:
     def welcome(self):
         self.wait_continue(
             "欢迎参加本次记忆实验\n\n"
-            "你会依次完成 4 组记忆任务，\n"
-            "每组之间有一小段休息，全程约 20 分钟。\n"
+            "本次只完成一组任务，大约 6 分钟。\n"
             "请把手放在键盘上，尽量保持放松、少动。\n\n"
             "任何时候想退出，按 Esc 即可。",
             "按 空格 开始",
@@ -211,7 +222,7 @@ class Experiment:
     def key_help(self):
         yes, no = CONFIG["keys"]["yes"].upper(), CONFIG["keys"]["no"].upper()
         self.wait_continue(
-            "正式任务每组分三步：\n\n"
+            "这一组分三步：\n\n"
             "① 看词：屏幕上一个一个出现两字词，请尽量记住。\n"
             "② 等待：屏幕出现一个 + 号，请保持安静、放松。\n"
             "③ 判断：屏幕依次出现 40 个词，\n"
@@ -227,7 +238,7 @@ class Experiment:
         cfg = CONFIG["practice"]
         if not cfg["enabled"]:
             return
-        sets = stimuli.load_practice(Path(cfg["list_file"]))
+        sets = stimuli.load_practice(asset(cfg["list_file"]))
         targets, distractors = sets["targets"], sets["distractors"]
         n_total = len(targets) + len(distractors)
 
@@ -270,10 +281,10 @@ class Experiment:
             "按 空格 进入正式实验",
         )
 
-    def block_intro(self, condition: str, block_index: int, total: int):
+    def block_intro(self, condition: str):
         spec = design.condition_spec(condition)
         self.wait_continue(
-            f"第 {block_index} / {total} 组 · {spec['name']}\n\n{spec['instruction']}",
+            f"本组任务：{spec['name']}\n\n{spec['instruction']}",
             "准备好了按 空格 开始",
         )
 
@@ -284,7 +295,10 @@ class Experiment:
         gap_s = cfg["word_gap_s"] * self.speed
         self.session.log_event(block_index, condition, "ENC_start")
 
-        audio_map = self._load_word_audio(condition, [t["word"] for t in trials])
+        audio_map = {}
+        if self.use_audio and spec["play_word_audio"]:
+            audio_map = self._load_word_audio(
+                self.word_list, [t["word"] for t in trials])
         if spec["play_music"]:
             self._music_start()
 
@@ -297,7 +311,8 @@ class Experiment:
             self.session.log_event(block_index, condition, f"word_{t['trial_index']}")
             self.session.log_trial(
                 order_index=self.order_index, order="".join(self.order),
-                block_index=block_index, condition=condition, phase="encode",
+                block_index=block_index, condition=condition,
+                word_list=self.word_list, phase="encode",
                 trial_index=t["trial_index"], word=t["word"], is_target=1,
                 response="", correct="", rt_ms="", note="",
             )
@@ -327,7 +342,8 @@ class Experiment:
                          "correct": ok, "rt_ms": rt})
             self.session.log_trial(
                 order_index=self.order_index, order="".join(self.order),
-                block_index=block_index, condition=condition, phase="recognition",
+                block_index=block_index, condition=condition,
+                word_list=self.word_list, phase="recognition",
                 trial_index=t["trial_index"], word=t["word"],
                 is_target=int(bool(t["is_target"])),
                 response=resp if resp else "none",
@@ -380,16 +396,8 @@ class Experiment:
             self._hold(None, 0.25 * self.speed)
         return correct, resp, (None if rt is None else rt * 1000.0)
 
-    def rest(self):
-        self.wait_continue(
-            f"这一组结束了，请休息 {int(CONFIG['timing']['rest_s'])} 秒左右。\n\n"
-            "可以放松手和眼睛、调整坐姿，\n"
-            "但尽量保持头部不要大幅移动。",
-            "休息好按 空格 继续",
-        )
-
     def finish(self):
-        self._text("实验结束，感谢你的参与！\n\n请举手示意主试。", self.instr_h).draw()
+        self._text("这一组结束了，感谢你的参与！\n\n请举手示意主试。", self.instr_h).draw()
         self.win.flip()
         core.wait(0.2 if self.autopilot else 2.0)
 

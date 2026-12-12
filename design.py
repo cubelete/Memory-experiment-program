@@ -1,5 +1,11 @@
 # -*- coding: utf-8 -*-
-"""实验设计逻辑：条件顺序、试次构建、再认计分。
+"""实验设计逻辑：条件顺序、词表分配、试次构建、再认计分。
+
+两个“顺序”是分开的（见实验方案设计表 1）：
+  条件顺序  —— 按 4×4 Latin Square 轮换（abcd / bcda / cdab / dabc）；
+  词表顺序  —— 固定为 ABCD，与条件顺序无关。
+这样词表与条件之间不再有固定对应，四次运行的 16 种「条件×词表」配对里
+每种都会出现 4 次（32 人时每种 8 次），词表本身就被平衡掉了。
 
 这个模块不依赖 PsychoPy，可以单独测试（python selftest.py）。
 """
@@ -39,20 +45,38 @@ def condition_order(subject_id: str) -> list[str]:
     return list(CONFIG["design"]["orders"][idx])
 
 
+def word_list_order() -> list[str]:
+    """词表的使用顺序：固定 ABCD，与条件顺序无关（实验方案设计表 1）。"""
+    return list("ABCD")
+
+
+def pairings(subject_id: str) -> list[tuple[str, str]]:
+    """该被试四次运行的 (条件, 词表) 配对，第 k 次 = (条件顺序[k], ABCD[k])。
+
+    程序本身不按这个表自动排——每次运行由主试指定两组字母；
+    这个函数只用于核对平衡性（selftest）和事后查表。
+    """
+    return list(zip(condition_order(subject_id), word_list_order()))
+
+
 def rng_for(subject_id: str, salt: str = "") -> random.Random:
     """按被试编号固定随机种子，保证同一被试重跑时顺序一致、可复现。"""
     seed = f"{subject_number(subject_id)}|{salt}"
     return random.Random(seed)
 
 
-def build_encode_trials(targets: list[str], subject_id: str, condition: str,
+def build_encode_trials(targets: list[str], subject_id: str, word_list: str,
                         shuffle: bool = None) -> list[dict]:
-    """编码阶段试次：每个记忆词一次，附上预定呈现时间。"""
+    """编码阶段试次：每个记忆词一次，附上预定呈现时间。
+
+    随机种子只跟词表走（encode-<词表>），所以同一被试的 A 词表无论配到哪个条件，
+    呈现顺序都一致，词表本身不引入额外差异。
+    """
     if shuffle is None:
         shuffle = CONFIG["design"]["shuffle_encode"]
     words = list(targets)
     if shuffle:
-        rng_for(subject_id, f"encode-{condition}").shuffle(words)
+        rng_for(subject_id, f"encode-{word_list}").shuffle(words)
     cfg = CONFIG["timing"]
     trials = []
     for i, w in enumerate(words):
@@ -66,10 +90,10 @@ def build_encode_trials(targets: list[str], subject_id: str, condition: str,
 
 
 def build_recognition_trials(targets: list[str], distractors: list[str],
-                             subject_id: str, condition: str) -> list[dict]:
+                             subject_id: str, word_list: str) -> list[dict]:
     """再认阶段：记忆词与混淆词混合后整体随机，不另外挑词。"""
     pool = [(w, True) for w in targets] + [(w, False) for w in distractors]
-    rng_for(subject_id, f"test-{condition}").shuffle(pool)
+    rng_for(subject_id, f"test-{word_list}").shuffle(pool)
     return [
         {"trial_index": i + 1, "word": w, "is_target": is_t}
         for i, (w, is_t) in enumerate(pool)

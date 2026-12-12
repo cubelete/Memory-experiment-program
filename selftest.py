@@ -2,7 +2,7 @@
 """自检脚本。
 
     python selftest.py           # 只跑纯逻辑测试（不开窗口，几秒钟）
-    python selftest.py --e2e     # 另外自动答完一整轮实验，检查生成的 CSV
+    python selftest.py --e2e     # 另外自动答完一组实验，检查生成的 CSV
 """
 
 from __future__ import annotations
@@ -55,6 +55,28 @@ def test_subject_and_order():
         counts[o] = counts.get(o, 0) + 1
     check("32 人时四种顺序各 8 人", all(v == 8 for v in counts.values()), str(counts))
 
+    print("\n[1b] 词表顺序固定 ABCD，与条件顺序解耦")
+    for n in (1, 9, 17, 25, 32):
+        lists = [lst for _, lst in design.pairings(f"S{n:02d}")]
+        check(f"S{n:02d} 四次词表顺序都是 A-B-C-D",
+              lists == ["A", "B", "C", "D"], str(lists))
+    # 4×4 配对：32 人 × 4 次 = 128 次，16 种「条件×词表」配对各 8 次
+    from collections import Counter
+    pairs = Counter()
+    for n in range(1, 33):
+        for cond, lst in design.pairings(f"S{n:02d}"):
+            pairs[(cond, lst)] += 1
+    check("16 种条件×词表配对全都出现", len(pairs) == 16, str(len(pairs)))
+    check("每种配对正好 8 次（32 人平衡）",
+          all(v == 8 for v in pairs.values()), str(sorted(pairs.values())))
+    check("同一被试四次用的词表互不重复",
+          all(len({lst for _, lst in design.pairings(f"S{n:02d}")}) == 4
+              for n in range(1, 33)))
+    check("S01 的配对是 (A,A)(B,B)(C,C)(D,D)",
+          design.pairings("S01") == [("A", "A"), ("B", "B"), ("C", "C"), ("D", "D")])
+    check("S09 的配对是 (B,A)(C,B)(D,C)(A,D)",
+          design.pairings("S09") == [("B", "A"), ("C", "B"), ("D", "C"), ("A", "D")])
+
 
 def test_word_lists():
     print("\n[2] 词表完整性")
@@ -94,6 +116,13 @@ def test_trials():
     check("同一被试重跑编码顺序可复现", same == [t["word"] for t in enc])
     other = [t["word"] for t in design.build_encode_trials(g["targets"], "S02", "A")]
     check("不同被试编码顺序不同", other != [t["word"] for t in enc])
+    check("编码顺序不等于词表原顺序（已打乱）",
+          [t["word"] for t in enc] != g["targets"])
+    # 随机种子只跟词表走：手动按 encode-<词表> 打乱，结果应与程序一致
+    manual = list(g["targets"])
+    design.rng_for("S01", "encode-A").shuffle(manual)
+    check("编码顺序=按词表种子打乱（与条件无关）",
+          [t["word"] for t in enc] == manual)
 
     rec = design.build_recognition_trials(g["targets"], g["distractors"], "S01", "A")
     check("再认 40 试次", len(rec) == 40)
@@ -104,6 +133,31 @@ def test_trials():
     positions = [i for i, t in enumerate(rec) if t["is_target"]]
     check("再认是混合随机而非前后分块",
           max(positions) - min(positions) > 20, str(positions))
+
+
+def test_audio_lookup():
+    print("\n[6] 音频按“词”查找（与呈现顺序无关）")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "B").mkdir()
+        for w in ("篮子", "椅子"):
+            (root / "B" / f"{w}.wav").write_bytes(b"fake")
+        (root / "手机.wav").write_bytes(b"fake")  # 平铺在 words/ 下也能找到
+
+        check("按组别子目录找到音频",
+              stimuli.find_word_audio(root, "B", "篮子") == root / "B" / "篮子.wav")
+        check("不带组别子目录也能找到",
+              stimuli.find_word_audio(root, "B", "手机") == root / "手机.wav")
+        check("还没录的词返回 None", stimuli.find_word_audio(root, "B", "秒表") is None)
+
+        # 模拟打乱后的编码序列：每个词拿到的仍是自己那条音频
+        shuffled = ["椅子", "秒表", "篮子", "手机"]
+        mapping = {w: stimuli.find_word_audio(root, "B", w) for w in shuffled}
+        check("打乱顺序后每个词仍配上自己的音频",
+              mapping["篮子"].name == "篮子.wav"
+              and mapping["椅子"].name == "椅子.wav"
+              and mapping["手机"].name == "手机.wav"
+              and mapping["秒表"] is None)
 
 
 def test_scoring():
@@ -152,7 +206,8 @@ def test_recorder():
             rows = list(csv.DictReader(f))
         check("trials 行数 4", len(rows) == 4, str(len(rows)))
         check("列名完整", set(rows[0]) == set(
-            ["subject", "order_index", "order", "block_index", "condition", "phase",
+            ["subject", "order_index", "order", "block_index", "condition",
+             "word_list", "phase",
              "trial_index", "word", "is_target", "response", "correct", "rt_ms",
              "t_rel_s", "t_abs", "note"]))
         check("反应时保留", rows[-1]["rt_ms"] == "512.3")
@@ -160,6 +215,38 @@ def test_recorder():
             ev = list(csv.DictReader(f))
         check("events 行数 1", len(ev) == 1)
         check("meta 写入", s.meta_path.exists())
+        check("文件名不带组别时保持原格式",
+              s.stem.startswith("S00_") and "None" not in s.stem)
+
+        s2 = Session(Path(td), "S01", {}, tag="C")
+        check("传组别时文件名含组别",
+              s2.stem.startswith("S01_C_"), s2.stem)
+        s2.close()
+
+
+def test_cli():
+    print("\n[7] 命令行参数")
+    import main as M
+    a = M.parse_args(["--subject", "S01", "--list", "B", "--condition", "C"])
+    check("条件解析为 C", a.condition == "C")
+    check("词表解析为 B", a.word_list == "B")
+    check("词表与条件互不绑定（可以 B 条件配 B 词表）",
+          M.parse_args(["-s", "S01", "-l", "A", "-c", "D"]).word_list == "A")
+    check("没给练习参数时留空（启动时会问）", a.practice is None)
+    check("--practice 为 True",
+          M.parse_args(["-s", "S01", "-c", "A", "--practice"]).practice is True)
+    check("--no-practice 为 False",
+          M.parse_args(["-s", "S01", "-c", "A", "--no-practice"]).practice is False)
+    try:
+        M.parse_args(["--condition", "E"])
+        check("非法条件应报错", False)
+    except SystemExit:
+        check("非法条件应报错", True)
+    try:
+        M.parse_args(["--list", "Z"])
+        check("非法词表应报错", False)
+    except SystemExit:
+        check("非法词表应报错", True)
 
 
 def run_logic():
@@ -169,8 +256,10 @@ def run_logic():
     test_subject_and_order()
     test_word_lists()
     test_trials()
+    test_audio_lookup()
     test_scoring()
     test_recorder()
+    test_cli()
     print("\n" + "-" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     for f in FAIL:
@@ -178,10 +267,11 @@ def run_logic():
     return 0 if not FAIL else 1
 
 
-def run_e2e(speed=0.02):
-    """自动答完一整轮，检查端到端产出的数据。"""
+def run_e2e(speed=0.02, condition="B", word_list="A"):
+    """自动答完一组，检查端到端产出的数据。"""
     print("\n" + "=" * 60)
-    print("端到端测试：自动作答跑完 4 组（约 30 秒，会弹出一个窗口）")
+    print(f"端到端测试：自动作答跑完一组（词表 {word_list} × 条件 {condition}），"
+          f"约 15 秒，会弹出一个窗口")
     print("=" * 60)
     # 清掉上一次的测试数据（只动 S99 这个测试编号的目录）
     data_dir = BASE / CONFIG["paths"]["data"] / "S99"
@@ -190,8 +280,9 @@ def run_e2e(speed=0.02):
         shutil.rmtree(data_dir)
 
     import main as M
-    args = M.parse_args(["--subject", "S99", "--mode", "demo",
-                         "--windowed", "--autopilot", "--no-audio",
+    args = M.parse_args(["--subject", "S99", "--list", word_list,
+                         "--condition", condition,
+                         "--windowed", "--autopilot", "--practice",
                          "--speed", str(speed)])
     code = M.run(args)
     check("进程正常结束", code == 0, f"退出码 {code}")
@@ -200,14 +291,18 @@ def run_e2e(speed=0.02):
     check("生成了 trials 文件", len(trials) == 1, str(trials))
     if not trials:
         return 1
+    check("文件名带条件与词表",
+          f"S99_cond{condition}_list{word_list}_" in trials[-1].name, trials[-1].name)
     with trials[-1].open(encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
     enc = [r for r in rows if r["phase"] == "encode"]
     rec = [r for r in rows if r["phase"] == "recognition"]
-    check("编码试次 80（4 组 × 20）", len(enc) == 80, str(len(enc)))
-    check("再认试次 160（4 组 × 40）", len(rec) == 160, str(len(rec)))
-    check("四个条件都跑到了",
-          {r["condition"] for r in rows} == {"A", "B", "C", "D"})
+    check("编码试次 20（一组）", len(enc) == 20, str(len(enc)))
+    check("再认试次 40（一组）", len(rec) == 40, str(len(rec)))
+    check("整份数据只有一个条件",
+          {r["condition"] for r in rows} == {condition})
+    check("整份数据只有一个词表",
+          {r["word_list"] for r in rows} == {word_list})
     check("再认都有按键", all(r["response"] in ("f", "j") for r in rec))
     check("再认都有反应时", all(r["rt_ms"] for r in rec))
     check("编码不写按键", all(r["response"] == "" for r in enc))
@@ -218,7 +313,7 @@ def run_e2e(speed=0.02):
     with events[-1].open(encoding="utf-8-sig") as f:
         ev = list(csv.DictReader(f))
     marks = [e["event"] for e in ev]
-    check("每组 26 条事件标记（4 组共 104）", len(ev) == 104, str(len(ev)))
+    check("一组 26 条事件标记（6 阶段 + 20 词）", len(ev) == 26, str(len(ev)))
     check("阶段标记齐全",
           all(m in marks for m in ["ENC_start", "ENC_end", "RET_start",
                                    "RET_end", "TEST_start", "TEST_end"]))
@@ -228,12 +323,15 @@ def run_e2e(speed=0.02):
     if summary:
         with summary[-1].open(encoding="utf-8-sig") as f:
             srows = list(csv.DictReader(f))
-        check("汇总 4 行", len(srows) == 4, str(len(srows)))
-        check("d′ 都是数字", all(abs(float(r["dprime"])) < 10 for r in srows))
+        check("汇总 1 行（单组）", len(srows) == 1, str(len(srows)))
+        check("d′ 是数字", all(abs(float(r["dprime"])) < 10 for r in srows))
+        check("汇总里记了词表与条件",
+              srows[0]["word_list"] == word_list
+              and srows[0]["condition"] == condition, str(srows[0]))
         print("\n  汇总预览：")
         for r in srows:
-            print(f"    {r['condition']} {r['name']}  H={r['hit_rate']}  "
-                  f"F={r['fa_rate']}  d′={r['dprime']}")
+            print(f"    词表 {r['word_list']} × 条件 {r['condition']} {r['name']}  "
+                  f"H={r['hit_rate']}  F={r['fa_rate']}  d′={r['dprime']}")
     print(f"\n  数据在：{data_dir}")
     print(f"\n通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     for f in FAIL:

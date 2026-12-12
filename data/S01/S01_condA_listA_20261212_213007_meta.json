@@ -1,14 +1,13 @@
 {
-  "mode": "full",
-  "blocks": [
-    "A",
-    "B",
-    "C",
-    "D"
-  ],
+  "mode": "single-group",
+  "condition": "A",
+  "condition_name": "只看",
+  "word_list": "A",
   "latin_order": "ABCD",
+  "list_order": "ABCD",
   "order_index": 0,
   "speed": 1.0,
+  "practice_done": true,
   "practice_words": {
     "targets": [
       "台灯",
@@ -51,7 +50,7 @@
         "Hiragino Sans GB",
         "PingFang SC"
       ],
-      "word_pt": 170,
+      "word_pt": 200,
       "instruction_pt": 32,
       "hint_pt": 26,
       "pt_to_px": 1.0
@@ -61,8 +60,7 @@
       "word_gap_s": 1.0,
       "retention_s": 60.0,
       "recognition_timeout_s": 5.0,
-      "practice_feedback_s": 0.6,
-      "rest_s": 45.0
+      "practice_feedback_s": 0.6
     },
     "keys": {
       "yes": "f",
@@ -93,5 +91,5 @@
     }
   },
   "subject": "S01",
-  "started_at": "2026-12-10 16:12:46"
+  "started_at": "2026-12-12 21:30:07"
 }

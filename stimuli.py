@@ -84,10 +84,14 @@ def check_no_overlap(practice: dict, groups: dict) -> None:
         raise StimulusError(f"练习词与正式词表重复：{bad}")
 
 
-def find_word_audio(audio_root: Path, condition: str, word: str) -> Path | None:
-    """找某个词对应的音频。支持 audio/words/A/篮子.wav 与 audio/words/篮子.wav。"""
+def find_word_audio(audio_root: Path, word_list: str, word: str) -> Path | None:
+    """找某个词对应的音频。
+
+    词表与条件已经解耦（B 条件可能配到任何一组词表），所以音频按“词表”归档：
+    支持 audio/words/B/篮子.wav（B = 词表），也支持全部平铺在 audio/words/ 下。
+    """
     root = Path(audio_root)
-    for folder in (root / condition, root):
+    for folder in (root / word_list, root):
         if not folder.exists():
             continue
         for ext in AUDIO_EXTS:
