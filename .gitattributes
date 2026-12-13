@@ -1,0 +1,10 @@
+# 二进制文件：不做换行转换，也不做文本 diff
+*.wav   binary
+*.mp3   binary
+*.m4a   binary
+*.png   binary
+*.jpg   binary
+*.docx  binary
+*.xlsx  binary
+*.psydat binary
+.DS_Store binary

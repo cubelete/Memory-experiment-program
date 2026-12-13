@@ -1,0 +1,63 @@
+# ============================================================
+# 多感官编码短期记忆实验 —— 版本库忽略规则
+# 原则：代码 / 词表 / 词音频入库；运行产物、被试数据、大体积音频不入库
+# ============================================================
+
+# ---------- macOS 系统文件 ----------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+Icon\r
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- PsychoPy 运行产物 ----------
+*.psydat
+*.psyexp
+*.log
+last-run-info/
+
+# ---------- 实验数据（每名被试运行后自动生成，不入库）----------
+# 数据靠本地备份 / 移动硬盘保管，避免二进制与隐私问题进版本库。
+# 如确需把某次正式数据存档，用：git add -f data/S05/
+data/*
+!data/.gitkeep
+
+# ---------- 音频 ----------
+# 词音频 stimuli/audio/words/A|B|C|D/*.wav 是运行必需素材（体积小），照常入库。
+# 背景音乐体积大、可替换，不入库：
+stimuli/audio/music/*
+!stimuli/audio/music/.gitkeep
+# 试听样音等临时目录（下划线开头）不入库：
+stimuli/audio/_*/
+
+# ---------- 导数 / 临时文件 ----------
+*.tmp
+*.bak
+*.orig
+~$*
+*.zip
+
+# ---------- 编辑器 / IDE ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
