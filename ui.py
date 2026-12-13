@@ -9,13 +9,61 @@ from __future__ import annotations
 import random
 from pathlib import Path
 
-from psychopy import core, event, sound, visual
+from psychopy import prefs
 
-import design
-import stimuli
 from config import CONFIG
 
 BASE_DIR = Path(__file__).resolve().parent
+
+# 虚拟声卡黑名单：声音进得去、出不来（Background Music / 会议软件 / 内录工具）
+_VIRTUAL_AUDIO = ("background music", "classin", "wemeet", "soundflower", "blackhole",
+                  "loopback", "virtual", "aggregate", "teams", "zoom", "obs", "vb-audio")
+
+
+def resolve_audio_device(requested: str = "auto") -> str | None:
+    """决定用哪个音频输出设备（返回设备名，None 表示沿用 PsychoPy 默认）。
+
+    config 里写 "auto" 时自动避开虚拟声卡、优先内置扬声器——因为 PTB 后端在
+    没指定设备时会拿“第一个”设备，而装了 Background Music 之类虚拟声卡后，
+    第一个往往就是它，结果是声音播进了虚拟通道、现场听不到。
+    """
+    if requested and requested.lower() != "auto":
+        return requested
+    try:
+        from psychtoolbox import audio as _pa
+        devices = _pa.get_devices()
+    except Exception:
+        return None
+
+    def has_out(d):
+        return float(d.get("NrOutputChannels") or 0) > 0
+
+    def is_virtual(name):
+        low = name.lower()
+        return any(v in low for v in _VIRTUAL_AUDIO)
+
+    named = [(d.get("DeviceName") or "", d) for d in devices]
+    # 1) 内置/外接扬声器
+    for name, d in named:
+        if has_out(d) and not is_virtual(name) and \
+                ("扬声器" in name or "speaker" in name.lower() or "耳机" in name):
+            return name
+    # 2) 任意可用的非虚拟输出设备
+    for name, d in named:
+        if has_out(d) and not is_virtual(name):
+            return name
+    return None
+
+
+# 必须在 import psychopy.sound 之前设置：PTB 后端在导入时读取该偏好
+_DEVICE = resolve_audio_device(CONFIG["audio"].get("device", "auto"))
+if _DEVICE:
+    prefs.hardware["audioDevice"] = _DEVICE
+
+from psychopy import core, event, sound, visual  # noqa: E402
+
+import design  # noqa: E402
+import stimuli  # noqa: E402
 
 
 def asset(relative: str) -> Path:
@@ -56,6 +104,9 @@ class Experiment:
         self.speed = speed
         self.autopilot = autopilot
         self.use_audio = audio and CONFIG["audio"]["enabled"]
+        if self.use_audio:
+            print(f"  [音频] 输出设备：{prefs.hardware['audioDevice']}"
+                  f"（音量 {CONFIG['audio']['volume']:.0%}）")
         self.order = design.condition_order(subject)
         self.order_index = design.order_index_for(subject)
         self._ap_rng = random.Random(f"{subject}|autopilot")

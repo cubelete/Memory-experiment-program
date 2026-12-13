@@ -149,6 +149,20 @@ D 条件缺音乐时会打印 `没找到背景音乐文件，D 组按无声处�
 唯一的例外是「整组录成一条长音频、按词表顺序念」那种文件——那种不能打乱，本程序也不支持，
 必须一词一文件。
 
+### B/C/D 组没声音怎么查
+
+程序启动时会打印一行 `[音频] 输出设备：xxx（音量 60%）`，先看这行。
+
+1. **设备是 `Background Music` / `ClassIn` / `WeMeet` 等虚拟声卡** → 声音进了虚拟通道，现场听不到。
+   装了 Background Music 这类音量混合器后，PsychoPy 的 PTB 后端会抓「第一个」设备，往往就是它。
+   程序已默认 `config.py` 里 `audio.device = "auto"`，自动避开虚拟声卡、优先内置扬声器；
+   也可以直接写死设备名（如 `"MacBook Pro扬声器"`）。
+2. **系统音量** → `osascript -e "get volume settings"` 看 `output volume`，太低（如 13%）就听不见，
+   `osascript -e "set volume output volume 65"` 调高。
+3. **A 组本来就没声音** → 条件 A 是「只看」，`play_word_audio = False`，是设计如此。
+   要验证音频用 B 条件 + 任一词表。
+4. **缺文件** → 见上面 `[音频] 词表 X 缺少 n/20` 那行。
+
 ## 数据
 
 每名被试一个目录 `data/S01/`，每次运行三到四个文件（文件名带条件和词表，四组不会混）：

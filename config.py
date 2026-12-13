@@ -68,6 +68,8 @@ CONFIG = {
     "audio": {
         "enabled": True,
         "volume": 0.6,                 # 60%
+        "device": "auto",              # 输出设备："auto" 自动避开虚拟声卡、优先扬声器；
+                                       # 也可写设备名，如 "MacBook Pro扬声器"
         "word_dir": "stimuli/audio/words",   # 按词表分组：A/篮子.wav，或全部平铺
         "music_dir": "stimuli/audio/music",  # 第一个音频文件循环播放
         "music_file": "",              # 指定文件名则忽略目录扫描
