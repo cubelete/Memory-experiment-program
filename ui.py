@@ -175,11 +175,15 @@ class Experiment:
         if event.getKeys(keyList=[CONFIG["keys"]["quit"]]):
             raise AbortExperiment()
 
-    def _hold(self, stim, dur: float):
+    def _hold(self, stim, dur: float, hook_at=None):
         """呈现 stim 共 dur 秒（按屏幕刷新对齐）。stim=None 表示空屏。
 
         屏幕只能在刷新时切换，所以按“提前半帧停手”来对齐目标时长，
         实测每试次误差在 ±10 ms 内，不会逐试次累积。
+
+        hook_at=(秒, 函数)：呈现到第 N 秒的那一次刷新时执行该函数，
+        用来让音频与屏幕画面精确对齐（例如 B 条件词后 0.5 s 起音频）。
+        dur 内未到达该时刻时，会在结束时补执行一次。
         """
         dur = max(0.0, dur)
         if stim is not None:
@@ -188,16 +192,22 @@ class Experiment:
         self.win.flip()
         t0 = t_prev
         stop_at = dur - 0.5 * self._frame_dur
+        pending = hook_at
         while self.clock.getTime() - t0 < stop_at:
             self._check_abort()
             if stim is not None:
                 stim.draw()
+            if pending is not None and self.clock.getTime() - t0 >= pending[0]:
+                self.win.callOnFlip(pending[1])   # 与这一帧同时起音
+                pending = None
             self.win.flip()
             now = self.clock.getTime()
             dt = now - t_prev
             if 0.002 < dt < 0.1:  # 用实测刷新间隔更新帧长估计
                 self._frame_dur = 0.85 * self._frame_dur + 0.15 * dt
             t_prev = now
+        if pending is not None:   # 延迟超过呈现时长（配置有误）时兜底，避免整段漏播
+            pending[1]()
 
     def wait_continue(self, text: str, hint: str = "按 空格 继续"):
         self._text(text, self.instr_h).draw()
@@ -344,12 +354,16 @@ class Experiment:
         spec = design.condition_spec(condition)
         show_s = cfg["word_show_s"] * self.speed
         gap_s = cfg["word_gap_s"] * self.speed
+        audio_delay = cfg.get("word_audio_delay_s", 0.0)
         self.session.log_event(block_index, condition, "ENC_start")
 
         audio_map = {}
         if self.use_audio and spec["play_word_audio"]:
             audio_map = self._load_word_audio(
                 self.word_list, [t["word"] for t in trials])
+            if audio_map and audio_delay >= show_s:
+                print(f"[警告] 音频延迟 {audio_delay}s ≥ 词呈现 {show_s}s，"
+                      f"音频将落在词消失前最后一帧，建议改小 config.py 的 word_audio_delay_s")
         if spec["play_music"]:
             self._music_start()
 
@@ -357,8 +371,8 @@ class Experiment:
         for t in trials:
             stim = self._text(t["word"], self.word_h)
             snd = audio_map.get(t["word"])
-            if snd is not None:
-                self.win.callOnFlip(snd.play)
+            # 词先单独呈现 audio_delay 秒，再起音频（音画同步到同一帧）
+            hook = (audio_delay, snd.play) if snd is not None else None
             self.session.log_event(block_index, condition, f"word_{t['trial_index']}")
             self.session.log_trial(
                 order_index=self.order_index, order="".join(self.order),
@@ -367,7 +381,7 @@ class Experiment:
                 trial_index=t["trial_index"], word=t["word"], is_target=1,
                 response="", correct="", rt_ms="", note="",
             )
-            self._hold(stim, show_s)
+            self._hold(stim, show_s, hook_at=hook)
             self._hold(None, gap_s)
 
         self._music_stop()

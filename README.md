@@ -81,6 +81,7 @@ cd 实验程序
 - 字号与颜色：`display.word_pt`（当前 200）、`display.text_color`、`display.bg_color`
 - 字体：`display.font_candidates`，按顺序找，本机装的是「Source Han Sans SC / 思源黑体」
 - 时长：`timing` 里的 2000 ms / 1000 ms / 60 s / 5 s
+- **B 组音频延迟**：`timing.word_audio_delay_s`（默认 0.5 = 词出现 0.5 s 后才起音）
 - 按键：`keys`
 - 编码词是否随机：`design.shuffle_encode`（默认 True，每位被试顺序不同、重跑可复现）
 - 四组条件的差异与指导语：`CONDITION_SPEC`
@@ -142,9 +143,21 @@ D 条件缺音乐时会打印 `没找到背景音乐文件，D 组按无声处�
 ### 打乱呈现顺序会不会配错音
 
 不会。编码阶段呈现顺序按被试随机打乱（`design.shuffle_encode`，种子只跟词表走），
-但音频是**按词查找**的：程序先给每个词找到它自己的文件，再在词出现的那一帧起播
-（`win.callOnFlip(snd.play)`，与词同步）。顺序怎么变，每个词响的都是它自己的读音；
+但音频是**按词查找**的：程序先给每个词找到它自己的文件，再在词出现后
+`word_audio_delay_s`（默认 0.5 s）的那一帧起播。顺序怎么变，每个词响的都是它自己的读音；
 词表配到哪个条件也不影响找音频（按词表目录查，不按条件目录查）。
+
+### B 组：词先出现 0.5 s，再起音频
+
+B 组不是「词和音同时出现」，而是**词单独呈现 0.5 s 后才播放读音**——这样被试先看清字形，
+再接上语音，避免音频抢先、把视觉编码挤掉。
+
+- 改延迟：`config.py` → `CONFIG["timing"]["word_audio_delay_s"]`（单位秒，0 就是老的同帧播放）
+- 实现位置：`ui.py` → `Experiment.encode()` 里 `hook = (audio_delay, snd.play)`，
+  配 `_hold(stim, show_s, hook_at=hook)`；`_hold` 内部用 `win.callOnFlip` 把起音对齐到刷新帧
+- 实测：设定 0.50 s，量到 0.510 s（1 帧 ≈ 16.7 ms 内）；改 0.2 / 0.8 s 同样只差 1 帧
+- 只在 `play_word_audio=True`（B 组）生效；A/C/D 不受影响。若延迟设得 ≥ 词呈现时长（2 s），
+  启动会打印 `[警告]`，并在词消失前最后一帧兜底播放
 
 唯一的例外是「整组录成一条长音频、按词表顺序念」那种文件——那种不能打乱，本程序也不支持，
 必须一词一文件。

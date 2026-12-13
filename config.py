@@ -43,6 +43,7 @@ CONFIG = {
     "timing": {
         "word_show_s": 2.0,        # 每个记忆词呈现 2000 ms
         "word_gap_s": 1.0,         # 词间空屏 1000 ms（20 词共 60 s）
+        "word_audio_delay_s": 0.5, # 音频在词出现后多少秒开始播（仅 B 条件有音频）
         "retention_s": 60.0,       # 保持期 60 s
         "recognition_timeout_s": 5.0,  # 再认单试次上限 5 s，超时记为未反应
         "practice_feedback_s": 0.6,    # 练习阶段的对错反馈时长
@@ -110,7 +111,7 @@ CONDITION_SPEC = {
         "play_music": False,
         "instruction": (
             "请先戴好耳机。\n"
-            "每个词出现的同时，你会听到它被读出来。\n"
+            "每个词出现约半秒后，你会听到它被读出来。\n"
             "请一边看一边听，尽量记住。\n\n"
             "不要跟着念出声。"
         ),
