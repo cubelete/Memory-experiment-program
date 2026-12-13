@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""批量生成某组记忆词的定长音频（默认：明亮男播音，0.600 s）。
+"""批量生成某组记忆词的定长音频（默认：上扬男播音，0.65 s）。
 
 用法：
     # 生成 A 组记忆词 -> stimuli/audio/words/A/
@@ -20,14 +20,19 @@ import argparse, csv, os, subprocess, sys, tempfile, urllib.error, urllib.reques
 import array, wave
 
 # ---------------------------------------------------------------- 固定配置
-VOICE_ID = "qwen-audio-3.1-tts-plus-vd-expbrgt-934bc2b1885f4a288b4ea919e9bf5087"
+VOICE_ID = "qwen-audio-3.1-tts-plus-vd-expup-4300c6c7e6124f0b9c3deca5e01cea70"
 TARGET_MODEL = "qwen-audio-3.1-tts-plus"   # 音色绑定的模型，不可跨模型使用
-VOICE_PROMPT = "男播音音色，音色明亮通透、高频清晰不沉闷，不带任何感情色彩，语气中性，两个字长度一致。"
+VOICE_PROMPT = ("男播音音色，音色明亮通透、高频清晰不沉闷，声音再上扬一点，"
+                "不带任何感情色彩，语气中性，两个字长度一致。")
 
-TARGET_S = 0.60      # 每条音频总长（秒）
+TARGET_S = 0.65      # 每条音频总长（秒）
 TAIL_MS = 20         # 尾部静音（毫秒）
 SR = 44100
 PEAK_DB = -6.0       # 峰值归一目标
+
+# 两字词在 rate=1.0 下的正常原生时长区间；超出且稳定复现 = 该音色发音异常
+NORMAL_LO, NORMAL_HI = 0.20, 0.60
+OUTLIER_MAX = 0.90   # 收敛阶段，超过这个时长视为又拖长了，不采用
 
 KEY_PATH = os.path.expanduser("~/.dashscope_key")
 TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
@@ -106,23 +111,52 @@ def finalize(samples, out):
     return len(samples) / SR
 
 
+def _gen(word, rate, td, tag):
+    """合成一条并按静音边界剪好，返回 (中间文件路径, 时长秒)。"""
+    raw = os.path.join(td, "raw_%s.wav" % tag)
+    with open(raw, "wb") as f:
+        f.write(synth(word, rate))
+    mid = os.path.join(td, "mid_%s.wav" % tag)
+    trim(raw, mid)
+    return mid, len(load(mid)) / SR
+
+
 def build(word, outpath):
-    """rate 逼近目标时长（最多 4 次），残余用 atempo 收尾，再强制对齐。"""
-    rate, best, calls = 1.0, None, 0
+    """探测正常读音 → 反推 rate → 迭代收敛 → atempo 微调 → 强制对齐。
+
+    有些音色会把个别词稳定读长（两字词读出 1 秒以上），那不是语速问题，
+    靠 rate 硬压只会又尖又急。所以先丢弃拖长样本，用正常读音的原生时长反推 rate。
+    """
     with tempfile.TemporaryDirectory() as td:
-        for k in range(4):
-            raw = os.path.join(td, "r%d.wav" % k)
-            with open(raw, "wb") as fh:
-                fh.write(synth(word, rate))
-            calls += 1
-            mid = os.path.join(td, "m%d.wav" % k)
-            trim(raw, mid)
-            d = len(load(mid)) / SR
-            if best is None or abs(d - MONO_S) < abs(best[1] - MONO_S):
-                best = (mid, d, rate)
-            if abs(d - MONO_S) <= 0.02:
+        normals = []
+        for k in range(8):
+            _, d = _gen(word, 1.0, td, "p%d" % k)
+            print("    探测 rate=1.00 -> %.3fs%s"
+                  % (d, "" if NORMAL_LO <= d <= NORMAL_HI else "   ← 拖长，丢弃"))
+            if NORMAL_LO <= d <= NORMAL_HI:
+                normals.append(d)
+            if len(normals) >= 2:
                 break
-            rate = max(0.5, min(2.0, rate * d / MONO_S))
+        if not normals:
+            raise RuntimeError("八次全部拖长：该音色对这个词的发音异常，需换音色")
+        normals.sort()
+        d0 = normals[len(normals) // 2]
+        rate = min(2.0, max(0.5, round(d0 / MONO_S, 2)))
+        print("    正常原生 %.3fs -> rate=%.2f" % (d0, rate))
+
+        best, calls = None, len(normals)
+        for rnd in range(3):
+            mid, d = _gen(word, rate, td, "t%d" % rnd)
+            calls += 1
+            print("    rate=%.2f -> %.3fs" % (rate, d))
+            if d < OUTLIER_MAX and (best is None or abs(d - MONO_S) < abs(best[1] - MONO_S)):
+                best = (mid, d, rate)
+            if abs(d - MONO_S) <= 0.01:
+                break
+            rate = min(2.0, max(0.5, round(rate * d / MONO_S, 2)))
+        if best is None:
+            raise RuntimeError("收敛阶段全部拖长，需换音色")
+
         src, d, rate_used = best
         f = d / MONO_S
         adj = os.path.join(td, "adj.wav")
