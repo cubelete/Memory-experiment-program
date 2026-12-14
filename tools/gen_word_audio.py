@@ -32,6 +32,9 @@ PEAK_DB = -6.0       # 峰值归一目标
 
 # 两字词在 rate=1.0 下的正常原生时长区间；超出且稳定复现 = 该音色发音异常
 NORMAL_LO, NORMAL_HI = 0.20, 0.60
+NEAR_TARGET_HI = 0.75  # 略超正常区间、但已接近目标时长的样本可直接微调使用
+READY_TOL = 0.08       # 探测样本与目标时长相差在此范围内：直接采用，不再重新合成
+PROBE_MAX = 4          # 探测次数上限（rate=1.00 试音）
 OUTLIER_MAX = 0.90   # 收敛阶段，超过这个时长视为又拖长了，不采用
 
 KEY_PATH = os.path.expanduser("~/.dashscope_key")
@@ -82,7 +85,16 @@ def load(path):
 
 
 def atempo(src, dst, factor):
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-af", "atempo=%.6f" % factor,
+    """变速率不变调。ffmpeg 单个 atempo 只接受 [0.5, 2.0]，超出时串联多级。"""
+    parts = []
+    if factor < 0.5:
+        parts = [factor * 2.0, 0.5]
+    elif factor > 2.0:
+        parts = [factor / 2.0, 2.0]
+    else:
+        parts = [factor]
+    af = ",".join("atempo=%.6f" % p for p in parts)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-af", af,
                     "-ar", str(SR), "-ac", "1", "-c:a", "pcm_s16le", dst], check=True)
 
 
@@ -121,31 +133,73 @@ def _gen(word, rate, td, tag):
     return mid, len(load(mid)) / SR
 
 
-def build(word, outpath):
+def build(word, outpath, pin_rate=None):
     """探测正常读音 → 反推 rate → 迭代收敛 → atempo 微调 → 强制对齐。
 
     有些音色会把个别词稳定读长（两字词读出 1 秒以上），那不是语速问题，
     靠 rate 硬压只会又尖又急。所以先丢弃拖长样本，用正常读音的原生时长反推 rate。
+    pin_rate 不为 None 时跳过探测，直接按指定语速取音（个别词发音不稳的兜底手段）。
     """
+    if pin_rate is not None:
+        with tempfile.TemporaryDirectory() as td:
+            best = None
+            for k in range(8):
+                mid, d = _gen(word, pin_rate, td, "f%d" % k)
+                print("    固定 rate=%.2f -> %.3fs%s"
+                      % (pin_rate, d, "" if d < OUTLIER_MAX else "   ← 拖长，丢弃"))
+                if d < OUTLIER_MAX and (best is None or abs(d - MONO_S) < abs(best[1] - MONO_S)):
+                    best = (mid, d, pin_rate)
+                if best is not None and abs(best[1] - MONO_S) <= 0.02:
+                    break
+            if best is None:
+                raise RuntimeError("固定语速下三次全部拖长")
+            f = best[1] / MONO_S
+            adj = os.path.join(td, "adj.wav")
+            if abs(f - 1.0) > 0.005:
+                atempo(best[0], adj, f)
+            else:
+                adj = best[0]
+            dur = finalize(load(adj), outpath)
+        return dur, pin_rate, f, k + 1
     with tempfile.TemporaryDirectory() as td:
-        normals = []
-        for k in range(8):
-            _, d = _gen(word, 1.0, td, "p%d" % k)
-            print("    探测 rate=1.00 -> %.3fs%s"
-                  % (d, "" if NORMAL_LO <= d <= NORMAL_HI else "   ← 拖长，丢弃"))
-            if NORMAL_LO <= d <= NORMAL_HI:
+        normals, near, ready = [], [], None
+        for k in range(PROBE_MAX):
+            mid, d = _gen(word, 1.0, td, "p%d" % k)
+            ok = NORMAL_LO <= d <= NORMAL_HI
+            # 略长于正常区间但已接近目标时长（如 0.65s）的样本，微调一下就能用
+            usable = (not ok) and MONO_S <= d <= NEAR_TARGET_HI
+            hit = abs(d - MONO_S) <= READY_TOL
+            label = "" if ok else ("   ← 略长，可微调" if usable else "   ← 拖长，丢弃")
+            if hit:
+                label = "   ← 已在目标时长附近，直接用"
+            print("    探测 rate=1.00 -> %.3fs%s" % (d, label))
+            if hit and (ready is None or abs(d - MONO_S) < abs(ready[1] - MONO_S)):
+                ready = (mid, d, 1.0)
+            if ok:
                 normals.append(d)
-            if len(normals) >= 2:
+            elif usable:
+                near.append(d)
+            if ready is not None:
                 break
-        if not normals:
-            raise RuntimeError("八次全部拖长：该音色对这个词的发音异常，需换音色")
-        normals.sort()
-        d0 = normals[len(normals) // 2]
-        rate = min(2.0, max(0.5, round(d0 / MONO_S, 2)))
-        print("    正常原生 %.3fs -> rate=%.2f" % (d0, rate))
+        if ready is None:
+            if normals:
+                normals.sort()
+                d0 = normals[len(normals) // 2]
+            elif near:
+                near.sort()
+                d0 = near[len(near) // 2]
+            else:
+                raise RuntimeError("%d 次探测全部拖长：该音色对这个词的发音异常" % PROBE_MAX)
+            rate = min(2.0, max(0.5, round(d0 / MONO_S, 2)))
+            print("    正常原生 %.3fs -> rate=%.2f" % (d0, rate))
 
-        best, calls = None, len(normals)
-        for rnd in range(3):
+        # 探测阶段若已撞上目标时长附近的样本，直接用它（只需极小 atempo），
+        # 避免为了把偏长的读音压回去而把 rate 拉高、听起来又尖又急。
+        best, calls = ready, len(normals) + len(near)
+        if best is not None:
+            print("    采用探测样本 %.3fs（rate=1.00，仅 atempo=%.3f）"
+                  % (best[1], best[1] / MONO_S))
+        for rnd in range(0 if best is not None else 3):
             mid, d = _gen(word, rate, td, "t%d" % rnd)
             calls += 1
             print("    rate=%.2f -> %.3fs" % (rate, d))
@@ -184,6 +238,7 @@ def main():
     ap.add_argument("--outdir", help="输出目录（默认 stimuli/audio/words/<词表号>）")
     ap.add_argument("--target", type=float, default=TARGET_S, help="目标时长秒，默认 %.2f" % TARGET_S)
     ap.add_argument("--force", action="store_true", help="覆盖已存在文件")
+    ap.add_argument("--rate", type=float, help="固定 TTS 语速（个别词自动收敛失效时的兜底，如 --rate 0.80）")
     a = ap.parse_args()
 
     if abs(a.target - TARGET_S) > 1e-9:
@@ -216,7 +271,7 @@ def main():
             print("[%2d/%2d] %-4s 跳过（已存在，加 --force 覆盖）" % (i, len(words), w))
             continue
         try:
-            dur, r, f, c = build(w, out)
+            dur, r, f, c = build(w, out, pin_rate=a.rate)
             flag = " [!rate边界]" if (r in (0.5, 2.0) or abs(f - 1) > 0.15) else ""
             rows.append((w, dur, r, f, c))
             print("[%2d/%2d] %-4s ok  %.4fs  rate=%.2f  atempo=%.3f  调用%d次%s"
