@@ -8,3 +8,4 @@
 *.xlsx  binary
 *.psydat binary
 .DS_Store binary
+*.bat   text eol=crlf
