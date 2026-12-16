@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
 import socket
@@ -16,10 +17,13 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.request
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
@@ -291,6 +295,102 @@ class TestRealRecorderIntegration(unittest.TestCase):
         self.assertEqual(meta["subject_id"], "S01")
         self.assertEqual(meta["condition"], "B")
         self.assertEqual(meta["word_list"], "A")
+
+
+class TestBypassOption(unittest.TestCase):
+    """采集台自检未通过时，主试可以在终端输入 y 绕过采集直接开始实验。"""
+
+    def tearDown(self):
+        import main
+        main.CONFIG["paths"]["data"] = self._orig_data
+
+    def setUp(self):
+        import main
+        self._orig_data = main.CONFIG["paths"]["data"]
+
+    def test_non_interactive_never_bypasses(self):
+        import main
+        with mock.patch.object(main.sys.stdin, "isatty", return_value=False), \
+             mock.patch("builtins.input") as fake_input:
+            self.assertFalse(main.ask_bypass_eeg())
+            fake_input.assert_not_called()
+
+    def test_prompt_defaults_to_exit_and_accepts_y(self):
+        import main
+        with mock.patch.object(main.sys.stdin, "isatty", return_value=True), \
+             mock.patch("builtins.input", side_effect=["x", ""]) as fake_input:
+            # x 不是有效答案要重问；空回车 = 不绕过
+            self.assertFalse(main.ask_bypass_eeg())
+            self.assertEqual(fake_input.call_count, 2)
+        for answer in ("y", "Y", "yes", "是"):
+            with mock.patch.object(main.sys.stdin, "isatty", return_value=True), \
+                 mock.patch("builtins.input", return_value=answer):
+                self.assertTrue(main.ask_bypass_eeg(), answer)
+
+    def test_declined_exits_without_creating_data(self):
+        import main
+        with tempfile.TemporaryDirectory() as td:
+            main.CONFIG["paths"]["data"] = td
+            args = main.parse_args([
+                "--subject", "S99", "--list", "A", "--condition", "B", "--practice",
+                "--eeg-http-port", str(free_tcp_port())])
+            with mock.patch.object(main.sys.stdin, "isatty", return_value=False), \
+                 redirect_stdout(io.StringIO()) as out:
+                code = main.run(args)
+            self.assertEqual(code, 1)
+            text = out.getvalue()
+            self.assertIn("脑电采集台自检未通过", text)
+            self.assertIn("已退出", text)
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_bypassed_run_continues_and_records_no_eeg(self):
+        import main
+        seen = {}
+
+        class AbortExperiment(Exception):
+            pass
+
+        class FakeExp:
+            def __init__(self, subject, session, **kw):
+                self.font, self.font_ok = "Fake", True
+                self.win = types.SimpleNamespace(size=(1024, 768))
+                seen["marks"] = kw.get("marks")
+                seen["calls"] = []
+
+            def __getattr__(self, name):
+                if name in ("welcome", "key_help", "practice", "block_intro",
+                            "rest_baseline", "encode", "retention", "finish", "close"):
+                    return lambda *a, **k: seen["calls"].append(name)
+                raise AttributeError(name)
+
+            def recognition(self, *a, **k):
+                seen["calls"].append("recognition")
+                return [{"is_target": True, "response": "f"},
+                        {"is_target": False, "response": "j"}]
+
+        fake_ui = types.ModuleType("ui")
+        fake_ui.Experiment = FakeExp
+        fake_ui.AbortExperiment = AbortExperiment
+
+        with tempfile.TemporaryDirectory() as td:
+            main.CONFIG["paths"]["data"] = td
+            args = main.parse_args([
+                "--subject", "S99", "--list", "A", "--condition", "B", "--practice",
+                "--eeg-http-port", str(free_tcp_port())])
+            with mock.patch.dict(sys.modules, {"ui": fake_ui}), \
+                 mock.patch.object(main.sys.stdin, "isatty", return_value=True), \
+                 mock.patch.object(main, "ask_bypass_eeg", return_value=True), \
+                 redirect_stdout(io.StringIO()) as out:
+                code = main.run(args)
+            self.assertEqual(code, 0)
+            self.assertIn("已选择绕过采集", out.getvalue())
+            self.assertIsNone(seen["marks"])          # 不向采集台发任何标记
+            self.assertIn("rest_baseline", seen["calls"])  # 流程照常：静息→编码→保持→再认
+            metas = list(Path(td).rglob("*_meta.json"))
+            self.assertEqual(len(metas), 1)
+            meta = json.loads(metas[0].read_text(encoding="utf-8"))
+            self.assertIs(meta["eeg_enabled"], False)
+            self.assertEqual(meta["eeg_session_id"], "")
 
 
 if __name__ == "__main__":

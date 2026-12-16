@@ -73,6 +73,28 @@ def ask_practice() -> bool:
         print("  请输入 y 或 n。")
 
 
+def ask_bypass_eeg() -> bool:
+    """采集台自检失败后问一句：是否绕过脑电采集直接开始实验。
+
+    默认不绕过：直接回车（或 n）= 退出，不会创建数据文件；
+    只有明确输入 y 才继续，此时本次运行没有脑电数据、也不发阶段标记。
+    非交互环境（没有终端可输入，如被测脚本调用）一律按“不绕过”处理。
+    """
+    if not sys.stdin.isatty():
+        return False
+    while True:
+        ans = input(
+            "\n是否绕过脑电采集，直接开始实验？\n"
+            "本次将没有脑电数据和阶段标记，只做行为实验。\n"
+            "输入 y 绕过并继续 / 直接回车或 n 退出 [y/N]："
+        ).strip().lower()
+        if ans in ("", "n", "no", "否", "不"):
+            return False
+        if ans in ("y", "yes", "是"):
+            return True
+        print("  请输入 y 或 n。")
+
+
 def ask_interactive(args):
     """没给参数时，用问答方式确定本次是否练习、被试编号、词表与条件。"""
     if args.subject is None:
@@ -135,14 +157,20 @@ def run(args):
         except muse_mark.RecorderError as exc:
             client.close()
             print("\n" + "=" * 62)
-            print("脑电采集台自检未通过，实验未开始：")
+            print("脑电采集台自检未通过：")
             print(str(exc))
             print("=" * 62)
-            return 1
-        eeg_client = client
-        print(f"[脑电] 采集台在线并正在记录：{eeg_session.get('session_id')}"
-              f"（被试 {eeg_session.get('subject_id')} · 条件 {eeg_session.get('condition')}"
-              f" · 词表 {eeg_session.get('word_list')}）")
+            if not ask_bypass_eeg():
+                print("已退出：实验未开始，未创建数据文件。")
+                return 1
+            eeg_enabled = False
+            print("[脑电] 已选择绕过采集：本次只做行为实验，"
+                  "没有脑电数据、不发阶段标记（meta 里 eeg_enabled=false）。")
+        else:
+            eeg_client = client
+            print(f"[脑电] 采集台在线并正在记录：{eeg_session.get('session_id')}"
+                  f"（被试 {eeg_session.get('subject_id')} · 条件 {eeg_session.get('condition')}"
+                  f" · 词表 {eeg_session.get('word_list')}）")
     else:
         print("[脑电] 已跳过采集台自检与打标（--no-eeg）；正式实验请勿加该参数。")
 
