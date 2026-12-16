@@ -44,9 +44,19 @@ CONFIG = {
         "word_show_s": 2.0,        # 每个记忆词呈现 2000 ms
         "word_gap_s": 1.0,         # 词间空屏 1000 ms（20 词共 60 s）
         "word_audio_delay_s": 0.5, # 音频在词出现后多少秒开始播（仅 B 条件有音频）
+        "rest_s": 60.0,            # 静息基线（睁眼注视 +）60 s，放在编码之前
         "retention_s": 60.0,       # 保持期 60 s
         "recognition_timeout_s": 5.0,  # 再认单试次上限 5 s，超时记为未反应
         "practice_feedback_s": 0.6,    # 练习阶段的对错反馈时长
+    },
+
+    # ---------- 脑电采集台（muse-eeg-app/assets/muse-lab）----------
+    "eeg": {
+        "enabled": True,       # True：启动时自检采集台并打阶段标记；--no-eeg 可临时关闭
+        "host": "127.0.0.1",   # 采集台与 PsychoPy 在同一台 Mac 上
+        "http_port": 8787,     # 采集页/服务端 HTTP 端口
+        "udp_port": 9001,      # 阶段标记 UDP 端口（与 server.py 一致）
+        "timeout_s": 1.0,      # 启动自检请求超时
     },
 
     # ---------- 按键 ----------

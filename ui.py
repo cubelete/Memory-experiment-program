@@ -97,10 +97,11 @@ def resolve_font(candidates: list[str]) -> tuple[str, bool]:
 class Experiment:
     def __init__(self, subject: str, session, *, word_list="A", fullscreen=True,
                  screen_index=0, speed=1.0, autopilot=False, audio=True,
-                 window_size=(1024, 768)):
+                 window_size=(1024, 768), marks=None):
         self.subject = subject
         self.word_list = word_list
         self.session = session
+        self.marks = marks
         self.speed = speed
         self.autopilot = autopilot
         self.use_audio = audio and CONFIG["audio"]["enabled"]
@@ -175,7 +176,12 @@ class Experiment:
         if event.getKeys(keyList=[CONFIG["keys"]["quit"]]):
             raise AbortExperiment()
 
-    def _hold(self, stim, dur: float, hook_at=None):
+    def _send_mark(self, label: str):
+        """向 Muse 采集台发送阶段标记；未接入采集台时（--no-eeg）静默跳过。"""
+        if self.marks is not None:
+            self.marks.send(label)
+
+    def _hold(self, stim, dur: float, hook_at=None, on_start=None):
         """呈现 stim 共 dur 秒（按屏幕刷新对齐）。stim=None 表示空屏。
 
         屏幕只能在刷新时切换，所以按“提前半帧停手”来对齐目标时长，
@@ -184,11 +190,15 @@ class Experiment:
         hook_at=(秒, 函数)：呈现到第 N 秒的那一次刷新时执行该函数，
         用来让音频与屏幕画面精确对齐（例如 B 条件词后 0.5 s 起音频）。
         dur 内未到达该时刻时，会在结束时补执行一次。
+
+        on_start：首帧翻屏时执行一次的函数，用来让阶段起点打标与画面同时发生。
         """
         dur = max(0.0, dur)
         if stim is not None:
             stim.draw()
         t_prev = self.clock.getTime()
+        if on_start is not None:
+            self.win.callOnFlip(on_start)
         self.win.flip()
         t0 = t_prev
         stop_at = dur - 0.5 * self._frame_dur
@@ -349,13 +359,39 @@ class Experiment:
             "准备好了按 空格 开始",
         )
 
+    def rest_baseline(self, condition: str, block_index: int = 1):
+        """静息基线：睁眼注视“+” rest_s 秒（默认 60 s），紧放在编码之前。
+
+        起点在翻屏时发 REST_START，结束后发 REST_END；与编码的 ENC 窗同流程。
+        """
+        rest_s = float(CONFIG["timing"].get("rest_s", 60.0))
+        dur = rest_s * self.speed
+        if dur <= 0:
+            return
+        seconds = max(1, int(round(dur)))
+        self.wait_continue(
+            f"接下来是 {seconds} 秒安静注视\n\n"
+            "请睁开眼睛，注视屏幕中央的 +，\n"
+            "身体放松、少动，自然眨眼，不要出声或睡着。\n\n"
+            "主试确认头环正在采集后，按 空格 开始。",
+            "按 空格 开始",
+        )
+        fix = self._text("+", self.word_h)
+
+        def on_start():
+            self.session.log_event(block_index, condition, "REST_start")
+            self._send_mark("REST_START")
+
+        self._hold(fix, dur, on_start=on_start)
+        self.session.log_event(block_index, condition, "REST_end")
+        self._send_mark("REST_END")
+
     def encode(self, condition: str, trials: list[dict], block_index: int):
         cfg = CONFIG["timing"]
         spec = design.condition_spec(condition)
         show_s = cfg["word_show_s"] * self.speed
         gap_s = cfg["word_gap_s"] * self.speed
         audio_delay = cfg.get("word_audio_delay_s", 0.0)
-        self.session.log_event(block_index, condition, "ENC_start")
 
         audio_map = {}
         if self.use_audio and spec["play_word_audio"]:
@@ -368,40 +404,64 @@ class Experiment:
             self._music_start()
 
         self._hold(None, 1.0 * self.speed)
+        first_trial = True
         for t in trials:
             stim = self._text(t["word"], self.word_h)
             snd = audio_map.get(t["word"])
             # 词先单独呈现 audio_delay 秒，再起音频（音画同步到同一帧）
             hook = (audio_delay, snd.play) if snd is not None else None
-            self.session.log_event(block_index, condition, f"word_{t['trial_index']}")
+            idx = t["trial_index"]
+
+            def on_onset(idx=idx, is_first=first_trial):
+                # ENC_START 对齐到首词真正出现的那一次翻屏（不是前面的空屏）
+                if is_first:
+                    self.session.log_event(block_index, condition, "ENC_start")
+                    self._send_mark("ENC_START")
+                self.session.log_event(block_index, condition, f"word_{idx}")
+
+            first_trial = False
             self.session.log_trial(
                 order_index=self.order_index, order="".join(self.order),
                 block_index=block_index, condition=condition,
                 word_list=self.word_list, phase="encode",
-                trial_index=t["trial_index"], word=t["word"], is_target=1,
+                trial_index=idx, word=t["word"], is_target=1,
                 response="", correct="", rt_ms="", note="",
             )
-            self._hold(stim, show_s, hook_at=hook)
+            self._hold(stim, show_s, hook_at=hook, on_start=on_onset)
             self._hold(None, gap_s)
 
         self._music_stop()
         self.session.log_event(block_index, condition, "ENC_end")
+        self._send_mark("ENC_END")
 
     def retention(self, condition: str, block_index: int):
-        self.session.log_event(block_index, condition, "RET_start")
         fix = self._text("+", self.word_h)
-        self._hold(fix, CONFIG["timing"]["retention_s"] * self.speed)
+
+        def on_start():
+            self.session.log_event(block_index, condition, "RET_start")
+            self._send_mark("RET_START")
+
+        self._hold(fix, CONFIG["timing"]["retention_s"] * self.speed,
+                   on_start=on_start)
         self.session.log_event(block_index, condition, "RET_end")
+        self._send_mark("RET_END")
 
     def recognition(self, condition: str, trials: list[dict], block_index: int):
         timeout = CONFIG["timing"]["recognition_timeout_s"] * self.speed
         if self.speed < 1.0:
             timeout = max(timeout, CONFIG["demo"]["min_timeout_s"])
-        self.session.log_event(block_index, condition, "TEST_start")
         rows = []
+        first_trial = True
         for t in trials:
+            on_start = None
+            if first_trial:
+                def on_start():
+                    self.session.log_event(block_index, condition, "TEST_start")
+                    self._send_mark("TEST_START")
             ok, resp, rt = self._one_recognition_trial(
-                t["word"], bool(t["is_target"]), timeout, feedback=False)
+                t["word"], bool(t["is_target"]), timeout, feedback=False,
+                on_start=on_start)
+            first_trial = False
             rows.append({"trial_index": t["trial_index"], "word": t["word"],
                          "is_target": bool(t["is_target"]), "response": resp,
                          "correct": ok, "rt_ms": rt})
@@ -417,16 +477,19 @@ class Experiment:
                 note="timeout" if resp is None else "",
             )
         self.session.log_event(block_index, condition, "TEST_end")
+        self._send_mark("TEST_END")
         return rows
 
     def _one_recognition_trial(self, word: str, is_target: bool, timeout: float,
-                               feedback: bool = False):
+                               feedback: bool = False, on_start=None):
         """呈现一个再认词，返回 (是否正确, 按键或 None, 反应时 ms 或 None)。"""
         yes = CONFIG["keys"]["yes"]
         no = CONFIG["keys"]["no"]
         self._text(word, self.word_h).draw()
         self._text(f"{yes.upper()} = 出现过        {no.upper()} = 没出现过",
                    self.hint_h, pos=(0, -0.40), color="gray").draw()
+        if on_start is not None:
+            self.win.callOnFlip(on_start)
         self.win.flip()
         t0 = self.clock.getTime()
         event.clearEvents()
@@ -462,7 +525,13 @@ class Experiment:
         return correct, resp, (None if rt is None else rt * 1000.0)
 
     def finish(self):
-        self._text("这一组结束了，感谢你的参与！\n\n请举手示意主试。", self.instr_h).draw()
+        if self.marks is not None:
+            self._text("这一组结束了，感谢你的参与！\n\n请举手示意主试。",
+                       self.instr_h, pos=(0, 0.04)).draw()
+            self._text("主试：请回到采集页点击「停止并保存」",
+                       self.hint_h, pos=(0, -0.24), color="gray").draw()
+        else:
+            self._text("这一组结束了，感谢你的参与！\n\n请举手示意主试。", self.instr_h).draw()
         self.win.flip()
         core.wait(0.2 if self.autopilot else 2.0)
 

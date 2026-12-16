@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -237,6 +238,12 @@ def test_cli():
           M.parse_args(["-s", "S01", "-c", "A", "--practice"]).practice is True)
     check("--no-practice 为 False",
           M.parse_args(["-s", "S01", "-c", "A", "--no-practice"]).practice is False)
+    check("默认启用 EEG 自检", M.parse_args(["-s", "S01", "-c", "A"]).no_eeg is False)
+    check("--no-eeg 可跳过 EEG 自检",
+          M.parse_args(["-s", "S01", "-c", "A", "--no-eeg"]).no_eeg is True)
+    check("EEG 端口可覆盖",
+          M.parse_args(["-s", "S01", "-c", "A", "--eeg-http-port", "8799",
+                        "--eeg-udp-port", "9099"]).eeg_udp_port == 9099)
     try:
         M.parse_args(["--condition", "E"])
         check("非法条件应报错", False)
@@ -283,7 +290,7 @@ def run_e2e(speed=0.02, condition="B", word_list="A"):
     args = M.parse_args(["--subject", "S99", "--list", word_list,
                          "--condition", condition,
                          "--windowed", "--autopilot", "--practice",
-                         "--speed", str(speed)])
+                         "--no-eeg", "--speed", str(speed)])
     code = M.run(args)
     check("进程正常结束", code == 0, f"退出码 {code}")
 
@@ -313,10 +320,39 @@ def run_e2e(speed=0.02, condition="B", word_list="A"):
     with events[-1].open(encoding="utf-8-sig") as f:
         ev = list(csv.DictReader(f))
     marks = [e["event"] for e in ev]
-    check("一组 26 条事件标记（6 阶段 + 20 词）", len(ev) == 26, str(len(ev)))
+    check("一组 28 条事件标记（8 阶段 + 20 词）", len(ev) == 28, str(len(ev)))
     check("阶段标记齐全",
-          all(m in marks for m in ["ENC_start", "ENC_end", "RET_start",
+          all(m in marks for m in ["REST_start", "REST_end",
+                                   "ENC_start", "ENC_end", "RET_start",
                                    "RET_end", "TEST_start", "TEST_end"]))
+    t_by_event = {}
+    for e in ev:
+        t_by_event.setdefault(e["event"], float(e["t_rel_s"]))
+    if all(k in t_by_event for k in ("REST_start", "REST_end",
+                                     "ENC_start", "ENC_end")):
+        rest_dur = t_by_event["REST_end"] - t_by_event["REST_start"]
+        rest_expect = CONFIG["timing"]["rest_s"] * speed
+        check("静息基线时长 ≈ rest_s × speed",
+              abs(rest_dur - rest_expect) <= 0.25 * rest_expect + 0.15,
+              f"{rest_dur:.3f}s vs 期望 {rest_expect:.3f}s")
+        enc_dur = t_by_event["ENC_end"] - t_by_event["ENC_start"]
+        enc_expect = 20 * (CONFIG["timing"]["word_show_s"]
+                           + CONFIG["timing"]["word_gap_s"]) * speed
+        check("ENC_start→ENC_end 时长 ≈ 60 s × speed（不含预备空屏）",
+              abs(enc_dur - enc_expect) <= 0.25 * enc_expect + 0.15,
+              f"{enc_dur:.3f}s vs 期望 {enc_expect:.3f}s")
+        check("REST 在 ENC 之前，且 ENC 在 RET 之前",
+              t_by_event["REST_start"] < t_by_event["REST_end"]
+              < t_by_event["ENC_start"] < t_by_event["ENC_end"]
+              < t_by_event["RET_start"] < t_by_event["RET_end"])
+
+    meta_paths = sorted(data_dir.glob("*_meta.json"))
+    if meta_paths:
+        meta = json.loads(meta_paths[-1].read_text(encoding="utf-8"))
+        check("离线 e2e 的 meta 记录 eeg_enabled=False",
+              meta.get("eeg_enabled") is False)
+        check("离线 e2e 的 meta 里 eeg_session_id 为空字符串",
+              meta.get("eeg_session_id") == "")
 
     summary = sorted(data_dir.glob("*_summary.csv"))
     check("生成了汇总文件", len(summary) == 1)

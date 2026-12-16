@@ -23,6 +23,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 import design  # noqa: E402
+import muse_mark  # noqa: E402
 import stimuli  # noqa: E402
 from config import CONFIG  # noqa: E402
 from recorder import Session  # noqa: E402
@@ -45,6 +46,12 @@ def parse_args(argv=None):
     p.add_argument("--autopilot", action="store_true",
                    help="自动作答（自检用，不需要人操作）")
     p.add_argument("--no-audio", action="store_true", help="关闭音频（B/D 组按无声跑）")
+    p.add_argument("--no-eeg", action="store_true",
+                   help="跳过采集台自检与阶段打标（仅无头环排练/自检用，正式实验不要加）")
+    p.add_argument("--eeg-http-port", type=int, default=None,
+                   help="采集台 HTTP 端口（默认取 config.eeg.http_port，即 8787）")
+    p.add_argument("--eeg-udp-port", type=int, default=None,
+                   help="采集台 UDP 标记端口（默认取 config.eeg.udp_port，即 9001）")
     p.add_argument("--practice", dest="practice", action="store_true", default=None,
                    help="本次先做练习（不给这个参数也不给 --no-practice 时会问）")
     p.add_argument("--no-practice", dest="practice", action="store_false",
@@ -108,6 +115,37 @@ def run(args):
     speed = args.speed if args.speed is not None else 1.0
     order = design.condition_order(subject)
 
+    # ---------- 脑电采集台启动自检（必须在创建 Session 之前）----------
+    eeg_cfg = CONFIG.get("eeg", {})
+    eeg_enabled = bool(eeg_cfg.get("enabled", True)) and not args.no_eeg
+    eeg_client = None
+    eeg_session = None
+    if eeg_enabled:
+        http_port = (args.eeg_http_port if args.eeg_http_port is not None
+                     else int(eeg_cfg.get("http_port", 8787)))
+        udp_port = (args.eeg_udp_port if args.eeg_udp_port is not None
+                    else int(eeg_cfg.get("udp_port", 9001)))
+        client = muse_mark.RecorderClient(
+            host=eeg_cfg.get("host", muse_mark.DEFAULT_HOST),
+            http_port=http_port, udp_port=udp_port,
+            timeout=float(eeg_cfg.get("timeout_s", 1.0)),
+        )
+        try:
+            eeg_session = client.preflight(subject, condition, word_list)
+        except muse_mark.RecorderError as exc:
+            client.close()
+            print("\n" + "=" * 62)
+            print("脑电采集台自检未通过，实验未开始：")
+            print(str(exc))
+            print("=" * 62)
+            return 1
+        eeg_client = client
+        print(f"[脑电] 采集台在线并正在记录：{eeg_session.get('session_id')}"
+              f"（被试 {eeg_session.get('subject_id')} · 条件 {eeg_session.get('condition')}"
+              f" · 词表 {eeg_session.get('word_list')}）")
+    else:
+        print("[脑电] 已跳过采集台自检与打标（--no-eeg）；正式实验请勿加该参数。")
+
     # 四组词表都读一遍只为核对练习词不撞任何正式词；实际只用本次指定的那一组
     all_groups = load_lists(list("ABCD"))
     group = all_groups[word_list]
@@ -130,6 +168,8 @@ def run(args):
         "practice_done": do_practice,
         "practice_words": practice_sets,
         "audio_enabled": (not args.no_audio) and CONFIG["audio"]["enabled"],
+        "eeg_enabled": bool(eeg_enabled),
+        "eeg_session_id": (eeg_session or {}).get("session_id", ""),
         "config": CONFIG,
     }
     session = Session(BASE / CONFIG["paths"]["data"], subject, meta,
@@ -150,7 +190,8 @@ def run(args):
                             fullscreen=not args.windowed,
                             speed=speed,
                             autopilot=args.autopilot,
-                            audio=not args.no_audio)
+                            audio=not args.no_audio,
+                            marks=eeg_client)
         print(f"字体：{exp.font}（{'已找到' if exp.font_ok else '未精确匹配，已回退'}）"
               f"｜窗口 {exp.win.size[0]}x{exp.win.size[1]}")
 
@@ -159,6 +200,7 @@ def run(args):
         if do_practice:
             exp.practice()
         exp.block_intro(condition)
+        exp.rest_baseline(condition, 1)
 
         enc = design.build_encode_trials(group["targets"], subject, word_list)
         rec = design.build_recognition_trials(
@@ -186,6 +228,12 @@ def run(args):
         if exp is not None:
             exp.close()
         session.close()
+        if eeg_client is not None:
+            eeg_client.close()
+
+    if eeg_enabled:
+        print("\n[脑电] 本组已结束。请回到 Chrome 采集页点击「停止并保存」，"
+              "确认页面提示保存完成后再关闭采集台。")
 
     write_summary(session, summary)
     print_summary(summary)
