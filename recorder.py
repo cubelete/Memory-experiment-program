@@ -8,6 +8,9 @@ import json
 import time
 from pathlib import Path
 
+# phase="retention_task" 的保持期分心任务也写入本表：
+#   word = 算式文本（如 "6 + 7 = 13"），is_target = 算式本身是否正确（1/0），
+#   response = f/j/none，correct = 作答是否判对，rt_ms = 反应时。
 TRIAL_FIELDS = [
     "subject", "order_index", "order", "block_index", "condition", "word_list",
     "phase", "trial_index", "word", "is_target", "response", "correct",
@@ -78,6 +81,22 @@ class Session:
             row["t_abs"] = f"{t_abs:.4f}"
         self._trials_w.writerow(row)
         self._trials_f.flush()
+
+    def log_retention_trial(self, *, block_index, order_index, order, condition,
+                            word_list, trial_index, equation, is_correct,
+                            response, correct, rt_ms):
+        """记录一条保持期数学判断试次（phase=retention_task）。"""
+        self.log_trial(
+            order_index=order_index, order=order,
+            block_index=block_index, condition=condition,
+            word_list=word_list, phase="retention_task",
+            trial_index=trial_index, word=equation,
+            is_target=int(bool(is_correct)),
+            response=response if response else "none",
+            correct="" if correct is None else int(bool(correct)),
+            rt_ms=rt_ms,
+            note="timeout" if not response else "",
+        )
 
     def close(self) -> None:
         for f in (self._trials_f, self._events_f):

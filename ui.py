@@ -79,6 +79,49 @@ class AbortExperiment(RuntimeError):
     """被试或主试按了 Esc。"""
 
 
+def build_retention_equations(subject: str, condition: str, word_list: str,
+                              count: int, *, result_max: int = 20,
+                              correct_ratio: float = 0.5,
+                              salt: str = "retention") -> list[dict]:
+    """生成保持期分心任务：一位数加减法等式判断。
+
+    对错各半（correct_ratio），加减法题数也各半；算式用 subject/condition/词表
+    作随机种子，保证同一被试同一组可复现，四组题目互不相同。
+    """
+    rng = random.Random(f"{subject}|{condition}|{word_list}|{salt}")
+    count = max(1, int(count))
+    n_correct = max(0, min(count, int(round(count * float(correct_ratio)))))
+    ops = ["+"] * (count - count // 2) + ["-"] * (count // 2)
+    rng.shuffle(ops)
+    flags = [True] * n_correct + [False] * (count - n_correct)
+    rng.shuffle(flags)
+    tasks, seen = [], set()
+    for i in range(count):
+        op = ops[i]
+        for _ in range(200):
+            a, b = rng.randint(1, 9), rng.randint(1, 9)
+            if op == "-" and a <= b:   # 减法不进负数、也不出 0
+                continue
+            answer = a + b if op == "+" else a - b
+            if not 0 <= answer <= result_max:
+                continue
+            shown = answer
+            if not flags[i]:
+                shown = answer + rng.choice((-2, -1, 1, 2))
+                if shown == answer or not 0 <= shown <= result_max:
+                    continue
+            eq = f"{a} {op} {b} = {shown}"
+            if eq in seen:
+                continue
+            seen.add(eq)
+            tasks.append({"trial_index": i + 1, "equation": eq,
+                          "is_correct": bool(flags[i])})
+            break
+        else:
+            raise RuntimeError("无法生成足够的保持期数学等式，请检查 retention_task 配置")
+    return tasks
+
+
 def resolve_font(candidates: list[str]) -> tuple[str, bool]:
     """按顺序找第一个本机装了的字体，返回 (字体名, 是否精确命中)。"""
     try:
@@ -295,7 +338,8 @@ class Experiment:
         self.wait_continue(
             "这一组分三步：\n\n"
             "① 看词：屏幕上一个一个出现两字词，请尽量记住。\n"
-            "② 等待：屏幕出现一个 + 号，请保持安静、放松。\n"
+            "② 算术：屏幕依次出现算式，请判断等式是否正确。\n"
+            f"　　{yes} = 正确      {no} = 错误\n"
             "③ 判断：屏幕依次出现 40 个词，\n"
             "　　请判断它刚才是否出现过。\n\n"
             f"出现过 → 按 {yes}\n"
@@ -435,16 +479,97 @@ class Experiment:
         self._send_mark("ENC_END")
 
     def retention(self, condition: str, block_index: int):
-        fix = self._text("+", self.word_h)
+        """保持期：数学等式判断分心任务（默认 10 题 × 2 s = 20 s）。
 
-        def on_start():
+        用法说明屏不计入 RET 区间；RET_START 与首题同帧发出，RET_END 在末题结束。
+        被试每题按 F=正确 / J=错误，提前作答也等满每题时长再换题（固定节奏）。
+        """
+        total_s = float(CONFIG["timing"].get("retention_s", 0.0))
+        if total_s <= 0:
+            return
+        cfg = CONFIG.get("retention_task") or {}
+        trial_s = float(cfg.get("trial_s", 2.0))
+        count = int(cfg.get("count", max(1, round(total_s / trial_s))))
+        task_total = count * trial_s
+        if abs(task_total - total_s) > 1e-6:
+            print(f"[警告] timing.retention_s={total_s:g}s 与 retention_task "
+                  f"{count} 题 × {trial_s:g}s={task_total:g}s 不一致，"
+                  f"保持期按 {task_total:g}s 执行")
+        eqs = build_retention_equations(
+            self.subject, condition, self.word_list, count,
+            result_max=int(cfg.get("result_max", 20)),
+            correct_ratio=float(cfg.get("correct_ratio", 0.5)))
+
+        yes, no = CONFIG["keys"]["yes"].upper(), CONFIG["keys"]["no"].upper()
+        lead_in = float(cfg.get("lead_in_s", 2.0))
+        if lead_in > 0:
+            self._hold(self._text(
+                f"接下来请判断算式是否正确\n\n"
+                f"{yes} = 正确        {no} = 错误\n\n"
+                f"共 {count} 题，每题 {trial_s:g} 秒。\n"
+                "请又快又准，不要默念刚才的词语。", self.instr_h),
+                lead_in * self.speed)
+
+        eq_h = self._px(min(96.0, CONFIG["display"]["word_pt"] * 0.45))
+        dur = trial_s * self.speed
+
+        def on_first():
             self.session.log_event(block_index, condition, "RET_start")
             self._send_mark("RET_START")
 
-        self._hold(fix, CONFIG["timing"]["retention_s"] * self.speed,
-                   on_start=on_start)
+        for i, eq in enumerate(eqs):
+            stim = self._text(eq["equation"], eq_h)
+            resp, ok, rt = self._retention_trial(
+                stim, dur, eq["is_correct"],
+                on_start=on_first if i == 0 else None)
+            self.session.log_retention_trial(
+                order_index=self.order_index, order="".join(self.order),
+                block_index=block_index, condition=condition,
+                word_list=self.word_list, trial_index=eq["trial_index"],
+                equation=eq["equation"], is_correct=eq["is_correct"],
+                response=resp, correct=ok,
+                rt_ms="" if rt is None else f"{rt:.1f}",
+            )
         self.session.log_event(block_index, condition, "RET_end")
         self._send_mark("RET_END")
+
+    def _retention_trial(self, stim, dur: float, is_correct: bool, on_start=None):
+        """呈现一个数学等式，返回 (按键或 None, 判断对错或 None, 反应时 ms 或 None)。"""
+        yes, no = CONFIG["keys"]["yes"], CONFIG["keys"]["no"]
+        stim.draw()
+        if on_start is not None:
+            self.win.callOnFlip(on_start)
+        self.win.flip()
+        t0 = self.clock.getTime()
+        event.clearEvents()
+
+        if self.autopilot:
+            wait = min(dur * 0.35, 0.05 * max(self.speed, 0.2))
+            if wait > 0:
+                core.wait(wait)
+            right = self._ap_rng.random() < 0.9
+            resp = ((yes if is_correct else no) if right
+                    else (no if is_correct else yes))
+            rt = self.clock.getTime() - t0
+        else:
+            resp, rt = None, None
+            keys = event.waitKeys(
+                maxWait=dur, keyList=[yes, no, CONFIG["keys"]["quit"]],
+                timeStamped=self.clock)
+            if keys:
+                key, stamp = keys[0]
+                if key == CONFIG["keys"]["quit"]:
+                    raise AbortExperiment()
+                resp, rt = key, stamp - t0
+
+        ok = None
+        if resp is not None:
+            ok = (resp == yes) == bool(is_correct)
+
+        remain = dur - (self.clock.getTime() - t0)
+        if remain > 0.005:
+            self._hold(stim, remain)   # 提前作答也等满本题时长，保持固定节奏
+        return resp, ok, (None if rt is None else rt * 1000.0)
 
     def recognition(self, condition: str, trials: list[dict], block_index: int):
         timeout = CONFIG["timing"]["recognition_timeout_s"] * self.speed

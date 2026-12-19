@@ -45,9 +45,19 @@ CONFIG = {
         "word_gap_s": 1.0,         # 词间空屏 1000 ms（20 词共 60 s）
         "word_audio_delay_s": 0.5, # 音频在词出现后多少秒开始播（仅 B 条件有音频）
         "rest_s": 60.0,            # 静息基线（睁眼注视 +）60 s，放在编码之前
-        "retention_s": 60.0,       # 保持期 60 s
+        "retention_s": 20.0,       # 保持期 20 s（数学等式判断分心任务，应等于题数 × 每题时长）
         "recognition_timeout_s": 5.0,  # 再认单试次上限 5 s，超时记为未反应
         "practice_feedback_s": 0.6,    # 练习阶段的对错反馈时长
+    },
+
+    # ---------- 保持期分心任务（数学等式判断，四组相同）----------
+    # 防止被试在保持期默念词语；每题固定时长，提前作答也等满时间再换题。
+    "retention_task": {
+        "count": 10,           # 题数（10 题 × 2 s = 20 s，与 timing.retention_s 对应）
+        "trial_s": 2.0,        # 每题固定呈现时长（秒）
+        "result_max": 20,      # 算式结果允许范围 0–result_max
+        "correct_ratio": 0.5,  # 正确等式占比（0.5 = 对错各半）
+        "lead_in_s": 2.0,      # 任务前的说明屏时长（不计入 RET 打标区间）
     },
 
     # ---------- 脑电采集台（muse-eeg-app/assets/muse-lab）----------
