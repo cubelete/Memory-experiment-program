@@ -37,19 +37,52 @@ def free_tcp_port() -> int:
         return s.getsockname()[1]
 
 
-def start_stub(status_payload: dict):
+def start_stub(status_payload: dict, info_response=None, captured=None):
+    """最小假采集台：GET /api/status + POST /api/session_info。"""
     class Handler(BaseHTTPRequestHandler):
+        def _send(self, status: int, payload: dict):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             if self.path != "/api/status":
                 self.send_response(404)
                 self.end_headers()
                 return
-            body = json.dumps(status_payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send(200, status_payload)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(length).decode("utf-8") if length else "{}"
+            payload = json.loads(body) if body else {}
+            if captured is not None:
+                captured.append((self.path, payload))
+            if self.path != "/api/session_info":
+                self._send(404, {"ok": False, "error": "未知接口"})
+                return
+            if info_response is not None:
+                status, data = info_response
+                self._send(status, data)
+                return
+            sid = f"{payload.get('subject_id')}_cond{payload.get('condition')}_list{payload.get('word_list')}"
+            self._send(200, {
+                "ok": True, "session_id": sid, "dir": f"/tmp/fake/{sid}",
+                "meta": {
+                    "session_id": sid,
+                    "subject_id": payload.get("subject_id", ""),
+                    "condition": payload.get("condition", ""),
+                    "condition_name": "看+听",
+                    "word_list": payload.get("word_list", ""),
+                    "run_index": payload.get("run_index"),
+                    "info_bound": True,
+                    "force_start": False,
+                    "started_iso": "2026-12-20T10:00:00.000+08:00",
+                },
+            })
 
         def log_message(self, *args):
             pass
@@ -73,10 +106,11 @@ class TestMuseMarkUnit(unittest.TestCase):
 
     def _payload(self, **session_overrides):
         session = {
-            "session_id": "S01_condB_listA",
-            "subject_id": "S01", "condition": "B", "condition_name": "看+听",
-            "word_list": "A", "run_index": 1,
-            "dir": "/tmp/fake/S01_condB_listA", "eeg_rows": 0, "events": 0,
+            "session_id": "pending_20261220_100000",
+            "subject_id": "", "condition": "",
+            "condition_name": "", "word_list": "", "run_index": None,
+            "info_bound": False, "force_start": False,
+            "dir": "/tmp/fake/pending", "eeg_rows": 0, "events": 0,
         }
         session.update(session_overrides)
         return {
@@ -85,68 +119,66 @@ class TestMuseMarkUnit(unittest.TestCase):
             "queued_marks": 0, "last_event_id": 0,
         }
 
-    def test_preflight_ok_and_normalized(self):
-        srv, port = start_stub(self._payload())
+    def test_preflight_binds_info_with_program_input(self):
+        captured = []
+        srv, port = start_stub(self._payload(), captured=captured)
         try:
             c = muse_mark.RecorderClient(http_port=port, udp_port=1)
-            s = c.preflight("S01", "B", "A")
+            s = c.preflight(" S01 ", "b", " a ", 2)
             self.assertEqual(s["session_id"], "S01_condB_listA")
-            # 大小写与空白不应误报
-            s2 = c.preflight(" s01 ", "b", " a ")
-            self.assertEqual(s2["subject_id"], "S01")
+            self.assertEqual(s["subject_id"], "S01")
+            self.assertEqual(s["run_index"], 2)
+            self.assertTrue(s["info_bound"])
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0][0], "/api/session_info")
+            self.assertEqual(captured[0][1], {
+                "subject_id": "S01", "condition": "B", "word_list": "A", "run_index": 2,
+            })
+            # 不显式给 run_index 时由词表顺序推断（A→1）
+            s2 = c.preflight("S02", "C", "D")
+            self.assertEqual(s2["run_index"], 4)
+            self.assertEqual(captured[-1][1]["run_index"], 4)
             c.close()
         finally:
             srv.shutdown()
             srv.server_close()
 
     def test_preflight_not_recording(self):
-        srv, port = start_stub({"ok": True, "recording": False, "session": None})
+        captured = []
+        srv, port = start_stub({"ok": True, "recording": False, "session": None}, captured=captured)
         try:
             c = muse_mark.RecorderClient(http_port=port, udp_port=1)
             with self.assertRaises(muse_mark.RecorderError) as cm:
                 c.preflight("S01", "B", "A")
             self.assertIn("还没有开始采集", str(cm.exception))
+            self.assertEqual(captured, [], "未开始采集时不应 POST session_info")
             c.close()
         finally:
             srv.shutdown()
             srv.server_close()
 
-    def test_preflight_mismatch_lists_fields(self):
-        srv, port = start_stub(self._payload())
+    def test_preflight_server_rejects_conflict(self):
+        conflict = (409, {"ok": False, "error": "当前采集会话已绑定为 S01_condB_listA，且已有 3 条实验标记"})
+        srv, port = start_stub(self._payload(), info_response=conflict)
         try:
             c = muse_mark.RecorderClient(http_port=port, udp_port=1)
             with self.assertRaises(muse_mark.RecorderError) as cm:
-                c.preflight("S01", "C", "D")
+                c.preflight("S01", "C", "A", 1)
             msg = str(cm.exception)
-            self.assertIn("不一致", msg)
-            self.assertIn("条件：采集页为 B，本次程序为 C", msg)
-            self.assertIn("词表：采集页为 A，本次程序为 D", msg)
-            self.assertNotIn("被试编号：", msg)
-            c.close()
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-    def test_preflight_subject_mismatch(self):
-        srv, port = start_stub(self._payload())
-        try:
-            c = muse_mark.RecorderClient(http_port=port, udp_port=1)
-            with self.assertRaises(muse_mark.RecorderError) as cm:
-                c.preflight("S02", "B", "A")
-            self.assertIn("被试编号：采集页为 S01，本次程序为 S02", str(cm.exception))
+            self.assertIn("409", msg)
+            self.assertIn("已绑定为 S01_condB_listA", msg)
             c.close()
         finally:
             srv.shutdown()
             srv.server_close()
 
     def test_preflight_missing_session_id(self):
-        payload = self._payload()
-        del payload["session"]["session_id"]
-        srv, port = start_stub(payload)
+        bad = (200, {"ok": True, "meta": {"subject_id": "S01"}})
+        srv, port = start_stub(self._payload(), info_response=bad)
         try:
             c = muse_mark.RecorderClient(http_port=port, udp_port=1)
             with self.assertRaises(muse_mark.RecorderError) as cm:
-                c.preflight("S01", "B", "A")
+                c.preflight("S01", "B", "A", 1)
             self.assertIn("session_id", str(cm.exception))
             c.close()
         finally:
@@ -157,7 +189,7 @@ class TestMuseMarkUnit(unittest.TestCase):
         port = free_tcp_port()
         c = muse_mark.RecorderClient(http_port=port, udp_port=1, timeout=0.3)
         with self.assertRaises(muse_mark.RecorderError) as cm:
-            c.preflight("S01", "B", "A")
+            c.preflight("S01", "B", "A", 1)
         self.assertIn("未响应", str(cm.exception))
         c.close()
 
@@ -245,27 +277,45 @@ class TestRealRecorderIntegration(unittest.TestCase):
         self.assertIn("还没有开始采集", str(cm.exception))
 
     def test_full_mark_flow_with_real_server(self):
-        res = self._post("/api/session", {
-            "subject_id": "S01", "condition": "B", "word_list": "A", "run_index": 1,
-        })
+        # 1) 采集页开始采集：创建 pending 会话（无需实验信息）
+        res = self._post("/api/session", {})
         self.assertTrue(res["ok"])
-        session_id = res["session_id"]
+        pending_id = res["session_id"]
+        self.assertTrue(pending_id.startswith("pending_"))
+        data_dir = Path(self.tmp.name) / "data"
+        self.assertTrue((data_dir / pending_id).is_dir())
+
+        # 2) 实验程序启动：写入本次输入，会话改名
+        session = self.client.preflight("S01", "B", "A", 2)
+        session_id = session["session_id"]
         self.assertEqual(session_id, "S01_condB_listA")
+        self.assertEqual(session["run_index"], 2)
+        self.assertTrue(session["info_bound"])
+        self.assertTrue((data_dir / session_id).is_dir())
+        self.assertFalse((data_dir / pending_id).exists())
 
-        session = self.client.preflight("S01", "B", "A")
-        self.assertEqual(session["session_id"], session_id)
+        # 重复相同信息是幂等的
+        same = self.client.preflight("S01", "B", "A", 2)
+        self.assertEqual(same["session_id"], session_id)
 
-        # 字段不一致必须拒绝
-        with self.assertRaises(muse_mark.RecorderError):
-            self.client.preflight("S01", "C", "A")
-
-        # 按实际实验流程顺序发送 8 个阶段标记（UDP）
+        # 按实际实验流程顺序发送 8 个阶段标记（UDP）；先发一条再测冲突拒绝
         order = ["REST_START", "REST_END", "ENC_START", "ENC_END",
                  "RET_START", "RET_END", "TEST_START", "TEST_END"]
-        for label in order:
+        self.assertTrue(self.client.send(order[0]))
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            ev_path = data_dir / session_id / "events.csv"
+            if ev_path.exists() and ev_path.read_text(encoding="utf-8-sig").count("\n") >= 2:
+                break
+            time.sleep(0.05)
+        # 已有标记后不允许改绑为不同实验信息
+        with self.assertRaises(muse_mark.RecorderError) as cm:
+            self.client.preflight("S01", "C", "A", 2)
+        self.assertIn("已绑定", str(cm.exception))
+        for label in order[1:]:
             self.assertTrue(self.client.send(label), label)
 
-        events_path = Path(self.tmp.name) / "data" / session_id / "events.csv"
+        events_path = data_dir / session_id / "events.csv"
         deadline = time.time() + 3
         rows = []
         while time.time() < deadline:
@@ -282,19 +332,20 @@ class TestRealRecorderIntegration(unittest.TestCase):
         self.assertTrue(all(r["sample_index"] == "" for r in rows))
 
         # 外部保底记录同样存在
-        ext = Path(self.tmp.name) / "data" / "external_marks.jsonl"
+        ext = data_dir / "external_marks.jsonl"
         self.assertTrue(ext.exists())
         with ext.open(encoding="utf-8") as f:
             self.assertEqual(sum(1 for _ in f), len(order))
 
         end = self._post("/api/end", {})
         self.assertTrue(end["ok"])
-        meta = json.loads(
-            (Path(self.tmp.name) / "data" / session_id / "meta.json").read_text(encoding="utf-8"))
+        meta = json.loads((data_dir / session_id / "meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["rows"]["events"], 8)
         self.assertEqual(meta["subject_id"], "S01")
         self.assertEqual(meta["condition"], "B")
         self.assertEqual(meta["word_list"], "A")
+        self.assertEqual(meta["run_index"], 2)
+        self.assertTrue(meta["info_bound"])
 
 
 class TestBypassOption(unittest.TestCase):
@@ -391,6 +442,164 @@ class TestBypassOption(unittest.TestCase):
             meta = json.loads(metas[0].read_text(encoding="utf-8"))
             self.assertIs(meta["eeg_enabled"], False)
             self.assertEqual(meta["eeg_session_id"], "")
+
+
+class TestContinuousMode(unittest.TestCase):
+    """启动时可选“连续四组”：按 Latin Square 一次做完四组，组间按空格继续。"""
+
+    def tearDown(self):
+        import main
+        if hasattr(self, "_orig_data"):
+            main.CONFIG["paths"]["data"] = self._orig_data
+
+    def setUp(self):
+        import main
+        self._orig_data = main.CONFIG["paths"]["data"]
+
+    def test_ask_mode_defaults_single_and_accepts_four(self):
+        import main
+        with mock.patch("builtins.input", side_effect=["x", ""]):
+            self.assertEqual(main.ask_mode(), "single")
+        with mock.patch("builtins.input", return_value="1"):
+            self.assertEqual(main.ask_mode(), "single")
+        with mock.patch("builtins.input", return_value="2"):
+            self.assertEqual(main.ask_mode(), "four")
+
+    def test_interactive_four_asks_only_subject(self):
+        import main
+        args = main.parse_args(["--mode", "four"])
+        with mock.patch("builtins.input", return_value="S07") as fake_input:
+            args = main.ask_interactive(args)
+        self.assertEqual(fake_input.call_count, 1)
+        self.assertEqual(args.subject, "S07")
+        self.assertIsNone(args.word_list)
+        self.assertIsNone(args.condition)
+
+    def _fake_ui(self, seen):
+        class AbortExperiment(Exception):
+            pass
+
+        class FakeExp:
+            def __init__(self, subject, session, **kw):
+                self.font, self.font_ok = "Fake", True
+                self.win = types.SimpleNamespace(size=(1024, 768))
+                self.word_list = kw.get("word_list")
+                seen["word_list_at_init"] = kw.get("word_list")
+
+            def __getattr__(self, name):
+                if name in ("welcome", "key_help", "practice", "block_intro",
+                            "rest", "rest_baseline", "encode", "retention",
+                            "finish", "close"):
+                    def call(*a, _n=name, **k):
+                        seen["calls"].append((_n, a, self.word_list))
+                    return call
+                raise AttributeError(name)
+
+            def recognition(self, *a, **k):
+                seen["calls"].append(("recognition", a, self.word_list))
+                return [{"is_target": True, "response": "f"},
+                        {"is_target": False, "response": "j"}]
+
+        fake_ui = types.ModuleType("ui")
+        fake_ui.Experiment = FakeExp
+        fake_ui.AbortExperiment = AbortExperiment
+        return fake_ui
+
+    def test_four_mode_runs_all_blocks_with_rest(self):
+        import main
+        seen = {"calls": []}
+        fake_ui = self._fake_ui(seen)
+        with tempfile.TemporaryDirectory() as td:
+            main.CONFIG["paths"]["data"] = td
+            args = main.parse_args([
+                "--subject", "S99", "--mode", "four", "--no-practice",
+                "--no-eeg", "--windowed", "--speed", "0.2"])
+            with mock.patch.dict(sys.modules, {"ui": fake_ui}), \
+                 redirect_stdout(io.StringIO()) as out:
+                code = main.run(args)
+
+            self.assertEqual(code, 0, out.getvalue())
+            names = [n for n, _, _ in seen["calls"]]
+            self.assertEqual(names[:2], ["welcome", "key_help"])
+            self.assertEqual(names.count("block_intro"), 4)
+            self.assertEqual(names.count("rest"), 3)
+            self.assertEqual(names.count("rest_baseline"), 4)
+            self.assertEqual(names.count("encode"), 4)
+            self.assertEqual(names.count("retention"), 4)
+            self.assertEqual(names.count("recognition"), 4)
+            self.assertEqual(names[-2:], ["finish", "close"])
+            # 每组的 encode/retention/recognition 用的都是该组自己的词表
+            seq = [(n, wl) for n, _, wl in seen["calls"]
+                   if n in ("encode", "retention", "recognition")]
+            self.assertEqual([wl for _, wl in seq],
+                             ["A"] * 3 + ["B"] * 3 + ["C"] * 3 + ["D"] * 3)
+            self.assertEqual(seen["word_list_at_init"], "A")
+            # 3 次休息都夹在相邻两组之间（rest 后紧跟下一组 block_intro）
+            for i, (n, _a, _wl) in enumerate(seen["calls"]):
+                if n == "rest":
+                    self.assertEqual(seen["calls"][i + 1][0], "block_intro")
+            rest_args = [a for n, a, _ in seen["calls"] if n == "rest"]
+            self.assertEqual(rest_args, [(1, 4), (2, 4), (3, 4)])
+
+            # 汇总 4 行，配对 A×A / B×B / C×C / D×D
+            summaries = list(Path(td).rglob("*_summary.csv"))
+            self.assertEqual(len(summaries), 1)
+            with summaries[0].open(encoding="utf-8-sig") as f:
+                srows = list(csv.DictReader(f))
+            self.assertEqual([(r["condition"], r["word_list"]) for r in srows],
+                             [("A", "A"), ("B", "B"), ("C", "C"), ("D", "D")])
+            # meta 记连续模式与四组计划
+            metas = list(Path(td).rglob("*_meta.json"))
+            self.assertEqual(len(metas), 1)
+            meta = json.loads(metas[0].read_text(encoding="utf-8"))
+            self.assertEqual(meta["mode"], "continuous")
+            self.assertEqual(len(meta["blocks"]), 4)
+            self.assertEqual([(b["condition"], b["word_list"]) for b in meta["blocks"]],
+                             [("A", "A"), ("B", "B"), ("C", "C"), ("D", "D")])
+            self.assertIs(meta["eeg_enabled"], False)
+            self.assertIn("连续四组", out.getvalue())
+            self.assertIn("four_ABCD", metas[0].name)
+
+    def test_four_mode_binds_first_block_only(self):
+        import main
+        seen = {"calls": []}
+        fake_ui = self._fake_ui(seen)
+        captured = []
+        status = {
+            "ok": True, "recording": True, "queued_marks": 0, "last_event_id": 0,
+            "session": {
+                "session_id": "pending_20261220_100000", "subject_id": "",
+                "condition": "", "condition_name": "", "word_list": "",
+                "run_index": None, "info_bound": False, "force_start": False,
+                "dir": "/tmp/fake/pending", "eeg_rows": 0, "events": 0,
+            },
+        }
+        srv, port = start_stub(status, captured=captured)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                main.CONFIG["paths"]["data"] = td
+                args = main.parse_args([
+                    "--subject", "S99", "--mode", "four", "--no-practice",
+                    "--windowed", "--eeg-http-port", str(port), "--eeg-udp-port", "1"])
+                with mock.patch.dict(sys.modules, {"ui": fake_ui}), \
+                     redirect_stdout(io.StringIO()) as out:
+                    code = main.run(args)
+                self.assertEqual(code, 0, out.getvalue())
+                # 采集台只绑定一次：按第 1 组（条件 A · 词表 A · 第 1 轮）
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0][0], "/api/session_info")
+                self.assertEqual(captured[0][1], {
+                    "subject_id": "S99", "condition": "A",
+                    "word_list": "A", "run_index": 1,
+                })
+                self.assertIn("连续四组模式四组共用这一次采集会话", out.getvalue())
+                metas = list(Path(td).rglob("*_meta.json"))
+                meta = json.loads(metas[0].read_text(encoding="utf-8"))
+                self.assertIs(meta["eeg_enabled"], True)
+                self.assertEqual(meta["eeg_session_id"], "S99_condA_listA")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

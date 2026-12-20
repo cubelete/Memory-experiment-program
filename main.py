@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
-"""多感官编码短期记忆实验 —— 程序入口。每次只跑一组。
+"""多感官编码短期记忆实验 —— 程序入口。
 
-条件顺序（Latin Square）与词表顺序（固定 ABCD）是分开的两件事，程序不内置配对：
-每次运行由主试分别指定「用哪组词表」和「做哪组实验」。
+两种运行模式（启动时先选）：
+  - 单组：本次只做一组，由主试分别指定「词表」和「条件」；
+  - 连续四组：按 Latin Square 一次做完四组（条件顺序由被试编号决定，词表固定 ABCD），
+    组间按空格继续，不设固定休息计时。
 
 用法示例（在“实验程序”目录下）：
 
-    python main.py                                       # 交互式：问练习、编号、词表、条件
-    python main.py --subject S01 --list B --condition C   # 词表 B × 条件 C
-    python main.py --subject S01 --list A --condition D --speed 0.2   # 排练
+    python main.py                                       # 交互式：选模式、练习、编号、词表、条件
+    python main.py --subject S01 --list B --condition C   # 单组：词表 B × 条件 C
+    python main.py --subject S01 --mode four              # 连续四组
+    python main.py --subject S01 --mode four --speed 0.2  # 连续四组排练（时长压缩）
     python main.py --selftest --e2e                       # 自检 + 自动跑完一组
 """
 
@@ -34,12 +37,15 @@ SUMMARY_FIELDS = ["condition", "name", "word_list", "hits", "n_target",
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="多感官编码记忆实验（PsychoPy，每次一组）")
+    p = argparse.ArgumentParser(description="多感官编码记忆实验（PsychoPy）")
     p.add_argument("--subject", "-s", default=None, help="被试编号，如 S01")
+    p.add_argument("--mode", choices=["single", "four"], default=None,
+                   help="single 单组（需 --list 与 --condition）；"
+                        "four 连续四组（按 Latin Square 一次做完，忽略 --list/--condition）")
     p.add_argument("--list", "-l", dest="word_list", default=None, choices=list("ABCD"),
-                   help="本次用哪组词表：A / B / C / D")
+                   help="单组模式：本次用哪组词表 A / B / C / D")
     p.add_argument("--condition", "-c", default=None, choices=list("ABCD"),
-                   help="本次做哪组实验：A 只看 / B 看+听 / C 看+朗读 / D 看+听音乐")
+                   help="单组模式：本次做哪组实验：A 只看 / B 看+听 / C 看+朗读 / D 看+听音乐")
     p.add_argument("--windowed", action="store_true", help="窗口模式（不全屏，调试用）")
     p.add_argument("--speed", type=float, default=None,
                    help="时长缩放系数，1.0 为正常；0.2 表示全部压缩到 1/5（排练用）")
@@ -60,6 +66,20 @@ def parse_args(argv=None):
     p.add_argument("--e2e", action="store_true",
                    help="自检时连端到端也一起跑（会自动作答一组）")
     return p.parse_args(argv)
+
+
+def ask_mode() -> str:
+    """启动时先选运行模式：单组 / 连续四组。"""
+    print("\n请选择本次运行模式：")
+    print("  1  单组：本次只做一组（再选择词表和条件）")
+    print("  2  连续四组：按 Latin Square 顺序一次做完四组，组间按空格继续")
+    while True:
+        ans = input("输入 1 或 2 [回车=1]：").strip() or "1"
+        if ans == "1":
+            return "single"
+        if ans == "2":
+            return "four"
+        print("  请输入 1 或 2。")
 
 
 def ask_practice() -> bool:
@@ -96,9 +116,16 @@ def ask_bypass_eeg() -> bool:
 
 
 def ask_interactive(args):
-    """没给参数时，用问答方式确定本次是否练习、被试编号、词表与条件。"""
+    """没给参数时，用问答方式确定本次是否练习、被试编号、词表与条件。
+
+    连续四组模式不需要词表与条件：配对由 Latin Square 自动决定。
+    """
+    mode = args.mode or "single"
     if args.subject is None:
         args.subject = input("被试编号（如 S01）：").strip() or "S01"
+
+    if mode == "four":
+        return args
 
     if args.word_list is None:
         while True:
@@ -119,6 +146,29 @@ def ask_interactive(args):
     return args
 
 
+def plan_blocks(subject: str, mode: str, condition: str | None = None,
+                word_list: str | None = None) -> list[dict]:
+    """本次要跑的组（含词表、条件、轮次）。
+
+    单组：1 组，词表与条件由主试指定；
+    连续四组：条件按 Latin Square（被试编号决定），词表固定 A→B→C→D 与之一一配对，
+    第 1–4 组即第 1–4 轮。与 design.pairings() 的配对表完全一致。
+    """
+    if mode == "four":
+        order = design.condition_order(subject)
+        return [
+            {"block_index": i + 1, "condition": cond, "word_list": wl,
+             "run_index": i + 1}
+            for i, (cond, wl) in enumerate(zip(order, design.word_list_order()))
+        ]
+    return [{
+        "block_index": 1,
+        "condition": condition,
+        "word_list": word_list,
+        "run_index": design.word_list_order().index(word_list) + 1,
+    }]
+
+
 def load_lists(conditions):
     root = BASE / CONFIG["paths"]["word_lists"]
     return {c: stimuli.load_group(root, c) for c in conditions}
@@ -126,18 +176,35 @@ def load_lists(conditions):
 
 def run(args):
     subject = args.subject.strip().upper()
-    condition = (args.condition or "").strip().upper()
-    word_list = (args.word_list or "").strip().upper()
-    if condition not in ("A", "B", "C", "D"):
-        print("实验条件必须是 A/B/C/D 之一。")
-        return 1
-    if word_list not in ("A", "B", "C", "D"):
-        print("词表必须是 A/B/C/D 之一。")
+    mode = args.mode or "single"
+    if mode not in ("single", "four"):
+        print("运行模式必须是 single 或 four。")
         return 1
     speed = args.speed if args.speed is not None else 1.0
     order = design.condition_order(subject)
 
-    # ---------- 脑电采集台启动自检（必须在创建 Session 之前）----------
+    if mode == "four":
+        if args.word_list or args.condition:
+            print("[提示] 连续四组模式按 Latin Square 自动配对词表与条件，"
+                  "已忽略 --list / --condition。")
+        blocks = plan_blocks(subject, "four")
+    else:
+        condition = (args.condition or "").strip().upper()
+        word_list = (args.word_list or "").strip().upper()
+        if condition not in ("A", "B", "C", "D"):
+            print("实验条件必须是 A/B/C/D 之一。")
+            return 1
+        if word_list not in ("A", "B", "C", "D"):
+            print("词表必须是 A/B/C/D 之一。")
+            return 1
+        blocks = plan_blocks(subject, "single", condition, word_list)
+
+    first = blocks[0]
+    first_condition = first["condition"]
+    first_list = first["word_list"]
+    multi = len(blocks) > 1
+
+    # ---------- 脑电采集台启动自检与实验信息绑定（必须在创建 Session 之前）----------
     eeg_cfg = CONFIG.get("eeg", {})
     eeg_enabled = bool(eeg_cfg.get("enabled", True)) and not args.no_eeg
     eeg_client = None
@@ -153,7 +220,9 @@ def run(args):
             timeout=float(eeg_cfg.get("timeout_s", 1.0)),
         )
         try:
-            eeg_session = client.preflight(subject, condition, word_list)
+            # 连续四组共用一次采集会话：按第 1 组（条件/词表/第 1 轮）绑定。
+            eeg_session = client.preflight(
+                subject, first_condition, first_list, first["run_index"])
         except muse_mark.RecorderError as exc:
             client.close()
             print("\n" + "=" * 62)
@@ -165,18 +234,26 @@ def run(args):
                 return 1
             eeg_enabled = False
             print("[脑电] 已选择绕过采集：本次只做行为实验，"
-                  "没有脑电数据、不发阶段标记（meta 里 eeg_enabled=false）。")
+                  "没有脑电数据、不发阶段标记（meta 里 eeg_enabled=false）。"
+                  "若采集台仍在记录，本次行为数据不会关联该脑电会话。")
         else:
             eeg_client = client
-            print(f"[脑电] 采集台在线并正在记录：{eeg_session.get('session_id')}"
+            print(f"[脑电] 实验信息已写入采集台：{eeg_session.get('session_id')}"
                   f"（被试 {eeg_session.get('subject_id')} · 条件 {eeg_session.get('condition')}"
-                  f" · 词表 {eeg_session.get('word_list')}）")
+                  f" · 词表 {eeg_session.get('word_list')} · 第 {first['run_index']} 轮）")
+            if eeg_session.get("force_start"):
+                print("  [提示] 本次采集为「强制开始（调试）」，meta 已标记 force_start，"
+                      "正式实验数据不应包含。")
+            if multi:
+                print(f"  [注意] 连续四组模式四组共用这一次采集会话：会话信息只登记了第 1 组"
+                      f"（条件 {first_condition} · 词表 {first_list}），后 {len(blocks) - 1} 组的"
+                      "阶段标记也写进同一个会话。组间不要停止采集，"
+                      "四组全部结束后再回采集页点击「停止并保存」。")
     else:
         print("[脑电] 已跳过采集台自检与打标（--no-eeg）；正式实验请勿加该参数。")
 
-    # 四组词表都读一遍只为核对练习词不撞任何正式词；实际只用本次指定的那一组
+    # 四组词表都读一遍只为核对练习词不撞任何正式词
     all_groups = load_lists(list("ABCD"))
-    group = all_groups[word_list]
 
     practice_sets = {"targets": [], "distractors": []}
     do_practice = bool(args.practice) and CONFIG["practice"]["enabled"]
@@ -185,10 +262,12 @@ def run(args):
         stimuli.check_no_overlap(practice_sets, all_groups)
 
     meta = {
-        "mode": "single-group",
-        "condition": condition,
-        "condition_name": design.condition_name(condition),
-        "word_list": word_list,
+        "mode": "continuous" if multi else "single-group",
+        "condition": first_condition,
+        "condition_name": design.condition_name(first_condition),
+        "word_list": first_list,
+        "run_index": first["run_index"],
+        "blocks": blocks,
         "latin_order": "".join(order),
         "list_order": "".join(design.word_list_order()),
         "order_index": design.order_index_for(subject),
@@ -200,12 +279,20 @@ def run(args):
         "eeg_session_id": (eeg_session or {}).get("session_id", ""),
         "config": CONFIG,
     }
-    session = Session(BASE / CONFIG["paths"]["data"], subject, meta,
-                      tag=f"cond{condition}_list{word_list}")
+    tag = (f"four_{''.join(b['condition'] for b in blocks)}" if multi
+           else f"cond{first_condition}_list{first_list}")
+    session = Session(BASE / CONFIG["paths"]["data"], subject, meta, tag=tag)
 
-    print(f"\n本次：词表 {word_list}｜条件 {condition}"
-          f"（{design.condition_name(condition)}）"
-          f"｜时长系数 {speed}｜练习 {'做' if do_practice else '不做'}")
+    if multi:
+        plan_txt = " → ".join(
+            f"第 {b['block_index']} 组 {b['condition']}×{b['word_list']}"
+            for b in blocks)
+        print(f"\n本次：连续四组｜{plan_txt}"
+              f"｜时长系数 {speed}｜练习 {'做' if do_practice else '不做'}")
+    else:
+        print(f"\n本次：词表 {first_list}｜条件 {first_condition}"
+              f"（{design.condition_name(first_condition)}）"
+              f"｜时长系数 {speed}｜练习 {'做' if do_practice else '不做'}")
     print(f"数据目录：{session.dir}")
 
     import ui
@@ -214,7 +301,7 @@ def run(args):
     summary = []
     aborted = False
     try:
-        exp = ui.Experiment(subject, session, word_list=word_list,
+        exp = ui.Experiment(subject, session, word_list=first_list,
                             fullscreen=not args.windowed,
                             speed=speed,
                             autopilot=args.autopilot,
@@ -223,32 +310,41 @@ def run(args):
         print(f"字体：{exp.font}（{'已找到' if exp.font_ok else '未精确匹配，已回退'}）"
               f"｜窗口 {exp.win.size[0]}x{exp.win.size[1]}")
 
-        exp.welcome()
+        exp.welcome(len(blocks))
         exp.key_help()
         if do_practice:
             exp.practice()
-        exp.block_intro(condition)
-        exp.rest_baseline(condition, 1)
 
-        enc = design.build_encode_trials(group["targets"], subject, word_list)
-        rec = design.build_recognition_trials(
-            group["targets"], group["distractors"], subject, word_list)
+        for blk in blocks:
+            i = blk["block_index"]
+            cond = blk["condition"]
+            wl = blk["word_list"]
+            if i > 1:
+                exp.rest(i - 1, len(blocks))
+            exp.word_list = wl
+            group = all_groups[wl]
+            exp.block_intro(cond, i, len(blocks))
+            exp.rest_baseline(cond, i)
 
-        exp.encode(condition, enc, 1)
-        exp.retention(condition, 1)
-        rows = exp.recognition(condition, rec, 1)
+            enc = design.build_encode_trials(group["targets"], subject, wl)
+            rec = design.build_recognition_trials(
+                group["targets"], group["distractors"], subject, wl)
 
-        s = design.score_recognition(rows)
-        s["condition"] = condition
-        s["name"] = design.condition_name(condition)
-        s["word_list"] = word_list
-        summary.append(s)
-        print(f"  [词表 {word_list} × 条件 {condition} {s['name']}]"
-              f" 击中 {s['hits']}/{s['n_target']}"
-              f"  虚报 {s['false_alarms']}/{s['n_distractor']}"
-              f"  未反应 {s['no_response']}  d'={s['dprime']:.2f}")
+            exp.encode(cond, enc, i)
+            exp.retention(cond, i)
+            rows = exp.recognition(cond, rec, i)
 
-        exp.finish()
+            s = design.score_recognition(rows)
+            s["condition"] = cond
+            s["name"] = design.condition_name(cond)
+            s["word_list"] = wl
+            summary.append(s)
+            print(f"  [词表 {wl} × 条件 {cond} {s['name']}]"
+                  f" 击中 {s['hits']}/{s['n_target']}"
+                  f"  虚报 {s['false_alarms']}/{s['n_distractor']}"
+                  f"  未反应 {s['no_response']}  d'={s['dprime']:.2f}")
+
+        exp.finish(len(blocks))
     except ui.AbortExperiment:
         aborted = True
         print("\n已按 Esc 中止。已记录的数据已经写入磁盘。")
@@ -260,7 +356,9 @@ def run(args):
             eeg_client.close()
 
     if eeg_enabled:
-        print("\n[脑电] 本组已结束。请回到 Chrome 采集页点击「停止并保存」，"
+        sid = (eeg_session or {}).get("session_id", "")
+        done = "本次实验已结束" if multi else "本组已结束"
+        print(f"\n[脑电] {done}（采集会话 {sid}）。请回到 Chrome 采集页点击「停止并保存」，"
               "确认页面提示保存完成后再关闭采集台。")
 
     write_summary(session, summary)
@@ -312,13 +410,17 @@ def main(argv=None):
     if args.selftest:
         import selftest
         return selftest.main(e2e=args.e2e)
+    # 启动时先选运行模式：单组 / 连续四组
+    if args.mode is None:
+        args.mode = ask_mode() if sys.stdin.isatty() else "single"
     # 每次启动都问一次要不要练习；命令行显式给了 --practice / --no-practice 就不再问
     if args.practice is None:
         if sys.stdin.isatty():
             args.practice = ask_practice()
         else:
             args.practice = bool(CONFIG["practice"]["enabled"])
-    if args.subject is None or args.word_list is None or args.condition is None:
+    if args.subject is None or (args.mode == "single"
+                                and (args.word_list is None or args.condition is None)):
         args = ask_interactive(args)
     try:
         return run(args)

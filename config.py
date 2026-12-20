@@ -88,7 +88,7 @@ CONFIG = {
     # ---------- 音频（素材尚未生成时自动跳过）----------
     "audio": {
         "enabled": True,
-        "volume": 0.6,                 # 60%
+        # 程序内不再额外衰减音量：直接按音频文件自身电平播放（词音频统一峰值 -6 dBFS）
         "device": "auto",              # 输出设备："auto" 自动避开虚拟声卡、优先扬声器；
                                        # 也可写设备名，如 "MacBook Pro扬声器"
         "word_dir": "stimuli/audio/words",   # 按词表分组：A/篮子.wav，或全部平铺

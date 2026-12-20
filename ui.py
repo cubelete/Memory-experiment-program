@@ -149,8 +149,7 @@ class Experiment:
         self.autopilot = autopilot
         self.use_audio = audio and CONFIG["audio"]["enabled"]
         if self.use_audio:
-            print(f"  [音频] 输出设备：{prefs.hardware['audioDevice']}"
-                  f"（音量 {CONFIG['audio']['volume']:.0%}）")
+            print(f"  [音频] 输出设备：{prefs.hardware['audioDevice']}")
         self.order = design.condition_order(subject)
         self.order_index = design.order_index_for(subject)
         self._ap_rng = random.Random(f"{subject}|autopilot")
@@ -288,8 +287,7 @@ class Experiment:
                 continue
             key = str(path)
             if key not in self._audio_cache:
-                self._audio_cache[key] = sound.Sound(
-                    key, volume=CONFIG["audio"]["volume"])
+                self._audio_cache[key] = sound.Sound(key)
             found[w] = self._audio_cache[key]
         if missing:
             print(f"  [音频] 词表 {word_list} 缺少 {len(missing)}/{len(words)} 条朗读音频，"
@@ -308,7 +306,7 @@ class Experiment:
                     self._music_missing_warned = True
                 self._music = False
                 return
-            self._music = sound.Sound(str(path), volume=CONFIG["audio"]["volume"])
+            self._music = sound.Sound(str(path))
         if self._music is False:
             return
         try:
@@ -324,7 +322,17 @@ class Experiment:
                 pass
 
     # ------------------------------------------------------------------ 各阶段
-    def welcome(self):
+    def welcome(self, total_blocks: int = 1):
+        if total_blocks > 1:
+            self.wait_continue(
+                "欢迎参加本次记忆实验\n\n"
+                f"本次会连续完成 {total_blocks} 组任务，\n"
+                "每组之间可以按空格休息，全程约 20 分钟。\n"
+                "请把手放在键盘上，尽量保持放松、少动。\n\n"
+                "任何时候想退出，按 Esc 即可。",
+                "按 空格 开始",
+            )
+            return
         self.wait_continue(
             "欢迎参加本次记忆实验\n\n"
             "本次只完成一组任务，大约 6 分钟。\n"
@@ -396,10 +404,14 @@ class Experiment:
             "按 空格 进入正式实验",
         )
 
-    def block_intro(self, condition: str):
+    def block_intro(self, condition: str, block_index: int = 1, total_blocks: int = 1):
         spec = design.condition_spec(condition)
+        if total_blocks > 1:
+            head = f"第 {block_index} / {total_blocks} 组：{spec['name']}"
+        else:
+            head = f"本组任务：{spec['name']}"
         self.wait_continue(
-            f"本组任务：{spec['name']}\n\n{spec['instruction']}",
+            f"{head}\n\n{spec['instruction']}",
             "准备好了按 空格 开始",
         )
 
@@ -649,14 +661,27 @@ class Experiment:
             self._hold(None, 0.25 * self.speed)
         return correct, resp, (None if rt is None else rt * 1000.0)
 
-    def finish(self):
+    def rest(self, finished: int, total_blocks: int):
+        """连续四组模式：两组之间的休息屏。不设固定时长，按空格即进入下一组。"""
+        self.wait_continue(
+            f"第 {finished} 组已完成（共 {total_blocks} 组）。\n\n"
+            "请稍作休息，放松眼睛和手，\n"
+            "头环不用摘下，尽量少动。\n\n"
+            "休息好后按 空格 继续下一组。",
+            f"按 空格 开始第 {finished + 1} 组",
+        )
+
+    def finish(self, total_blocks: int = 1):
+        if total_blocks > 1:
+            head = f"{total_blocks} 组实验全部结束，感谢你的参与！\n\n请举手示意主试。"
+        else:
+            head = "这一组结束了，感谢你的参与！\n\n请举手示意主试。"
         if self.marks is not None:
-            self._text("这一组结束了，感谢你的参与！\n\n请举手示意主试。",
-                       self.instr_h, pos=(0, 0.04)).draw()
+            self._text(head, self.instr_h, pos=(0, 0.04)).draw()
             self._text("主试：请回到采集页点击「停止并保存」",
                        self.hint_h, pos=(0, -0.24), color="gray").draw()
         else:
-            self._text("这一组结束了，感谢你的参与！\n\n请举手示意主试。", self.instr_h).draw()
+            self._text(head, self.instr_h).draw()
         self.win.flip()
         core.wait(0.2 if self.autopilot else 2.0)
 

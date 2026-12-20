@@ -255,6 +255,31 @@ def test_cli():
     except SystemExit:
         check("非法词表应报错", True)
 
+    check("--mode four 可解析",
+          M.parse_args(["-s", "S01", "--mode", "four"]).mode == "four")
+    check("默认未指定模式时为 None（启动时问）",
+          M.parse_args(["-s", "S01", "-c", "A"]).mode is None)
+
+    print("\n[8] 连续四组的分组规划")
+    four = M.plan_blocks("S01", "four")
+    check("连续四组共 4 个 block", len(four) == 4)
+    check("S01 连续四组 = (A,A)(B,B)(C,C)(D,D)",
+          [(b["condition"], b["word_list"]) for b in four]
+          == [("A", "A"), ("B", "B"), ("C", "C"), ("D", "D")])
+    check("连续四组 block_index / run_index 为 1..4",
+          [b["block_index"] for b in four] == [1, 2, 3, 4]
+          and [b["run_index"] for b in four] == [1, 2, 3, 4])
+    check("S01 连续四组配对与 design.pairings 一致",
+          [(b["condition"], b["word_list"]) for b in four] == design.pairings("S01"))
+    for sid in ("S09", "S17", "S25"):
+        check(f"{sid} 连续四组配对与 design.pairings 一致",
+              [(b["condition"], b["word_list"]) for b in M.plan_blocks(sid, "four")]
+              == design.pairings(sid))
+    single = M.plan_blocks("S01", "single", "C", "B")
+    check("单组只规划 1 组、run_index 由词表决定",
+          single == [{"block_index": 1, "condition": "C", "word_list": "B",
+                      "run_index": 2}])
+
 
 def run_logic():
     print("=" * 60)
