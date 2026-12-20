@@ -140,7 +140,7 @@ def resolve_font(candidates: list[str]) -> tuple[str, bool]:
 class Experiment:
     def __init__(self, subject: str, session, *, word_list="A", fullscreen=True,
                  screen_index=0, speed=1.0, autopilot=False, audio=True,
-                 window_size=(1024, 768), marks=None):
+                 window_size=(1024, 768), marks=None, order=None):
         self.subject = subject
         self.word_list = word_list
         self.session = session
@@ -150,8 +150,13 @@ class Experiment:
         self.use_audio = audio and CONFIG["audio"]["enabled"]
         if self.use_audio:
             print(f"  [音频] 输出设备：{prefs.hardware['audioDevice']}")
-        self.order = design.condition_order(subject)
-        self.order_index = design.order_index_for(subject)
+        # 四组条件顺序：连续四组模式由主试输入后传入；单组模式缺省仍按被试编号推导
+        self.order = list(order) if order else design.condition_order(subject)
+        try:
+            self.order_index = [o.upper() for o in CONFIG["design"]["orders"]].index(
+                "".join(self.order))
+        except ValueError:
+            self.order_index = -1  # 主试输入的顺序不在预设 4 行 Latin Square 内
         self._ap_rng = random.Random(f"{subject}|autopilot")
 
         disp = CONFIG["display"]
@@ -416,7 +421,10 @@ class Experiment:
         )
 
     def rest_baseline(self, condition: str, block_index: int = 1):
-        """静息基线：睁眼注视“+” rest_s 秒（默认 60 s），紧放在编码之前。
+        """静息基线：睁眼注视“+” rest_s 秒（默认 60 s），放在练习结束后、第 1 组指导语之前。
+
+        每次实验只采集一次基线：练习结束页之后先做基线（指导语 + 注视采集），
+        再进入第 1 组指导语与编码；连续四组模式后 3 组不再重复基线（由 main.py 控制）。
 
         起点在翻屏时发 REST_START，结束后发 REST_END；与编码的 ENC 窗同流程。
         """

@@ -3,15 +3,15 @@
 
 两种运行模式（启动时先选）：
   - 单组：本次只做一组，由主试分别指定「词表」和「条件」；
-  - 连续四组：按 Latin Square 一次做完四组（条件顺序由被试编号决定，词表固定 ABCD），
-    组间按空格继续，不设固定休息计时。
+  - 连续四组：按操作者输入的 Latin Square 条件顺序一次做完四组
+    （词表固定 A→B→C→D 配到第 1–4 组），组间按空格继续，不设固定休息计时。
 
 用法示例（在“实验程序”目录下）：
 
     python main.py                                       # 交互式：选模式、练习、编号、词表、条件
     python main.py --subject S01 --list B --condition C   # 单组：词表 B × 条件 C
-    python main.py --subject S01 --mode four              # 连续四组
-    python main.py --subject S01 --mode four --speed 0.2  # 连续四组排练（时长压缩）
+    python main.py --subject S01 --mode four --order BADC # 连续四组（主试指定条件顺序）
+    python main.py --subject S01 --mode four --speed 0.2  # 连续四组排练（启动时输入顺序）
     python main.py --selftest --e2e                       # 自检 + 自动跑完一组
 """
 
@@ -41,7 +41,11 @@ def parse_args(argv=None):
     p.add_argument("--subject", "-s", default=None, help="被试编号，如 S01")
     p.add_argument("--mode", choices=["single", "four"], default=None,
                    help="single 单组（需 --list 与 --condition）；"
-                        "four 连续四组（按 Latin Square 一次做完，忽略 --list/--condition）")
+                        "four 连续四组（按 --order 指定的 Latin Square 顺序一次做完，"
+                        "忽略 --list/--condition）")
+    p.add_argument("--order", default=None,
+                   help="连续四组模式：四组条件的 Latin Square 顺序（A/B/C/D 的一个排列，"
+                        "如 BADC）；不提供时启动会询问")
     p.add_argument("--list", "-l", dest="word_list", default=None, choices=list("ABCD"),
                    help="单组模式：本次用哪组词表 A / B / C / D")
     p.add_argument("--condition", "-c", default=None, choices=list("ABCD"),
@@ -72,7 +76,7 @@ def ask_mode() -> str:
     """启动时先选运行模式：单组 / 连续四组。"""
     print("\n请选择本次运行模式：")
     print("  1  单组：本次只做一组（再选择词表和条件）")
-    print("  2  连续四组：按 Latin Square 顺序一次做完四组，组间按空格继续")
+    print("  2  连续四组：按主试输入的 Latin Square 顺序一次做完四组，组间按空格继续")
     while True:
         ans = input("输入 1 或 2 [回车=1]：").strip() or "1"
         if ans == "1":
@@ -80,6 +84,35 @@ def ask_mode() -> str:
         if ans == "2":
             return "four"
         print("  请输入 1 或 2。")
+
+
+def normalize_order(text) -> str | None:
+    """把操作者输入的条件顺序规整成 4 个字母（如 'b a d c' → 'BADC'）。
+
+    必须是 A/B/C/D 各出现一次的一个排列，否则返回 None。
+    """
+    if text is None:
+        return None
+    if isinstance(text, (list, tuple)):
+        text = "".join(text)
+    s = str(text).strip().upper()
+    for sep in (" ", "\t", "\u3000", ",", "，", "→", "＞", ">", "-", "_", "/"):
+        s = s.replace(sep, "")
+    if len(s) != 4 or sorted(s) != ["A", "B", "C", "D"]:
+        return None
+    return s
+
+
+def ask_order() -> str:
+    """连续四组模式下由主试输入四组条件的 Latin Square 顺序。"""
+    print("\n连续四组：请输入本次四组实验的条件顺序（A/B/C/D 的一个排列）。")
+    print("  · 按分组表填写条件顺序，词表固定按 A→B→C→D 配到第 1–4 组；")
+    print("  · 标准 Latin Square 行为 ABCD / BCDA / CDAB / DABC，也可填其它不重复排列。")
+    while True:
+        ans = normalize_order(input("四组条件顺序（4 个字母，如 BADC）："))
+        if ans is not None:
+            return ans
+        print("  请输入 A、B、C、D 各一次，共 4 个字母（例如 BADC）。")
 
 
 def ask_practice() -> bool:
@@ -125,6 +158,8 @@ def ask_interactive(args):
         args.subject = input("被试编号（如 S01）：").strip() or "S01"
 
     if mode == "four":
+        if normalize_order(args.order) is None:
+            args.order = ask_order()
         return args
 
     if args.word_list is None:
@@ -147,19 +182,21 @@ def ask_interactive(args):
 
 
 def plan_blocks(subject: str, mode: str, condition: str | None = None,
-                word_list: str | None = None) -> list[dict]:
+                word_list: str | None = None, order=None) -> list[dict]:
     """本次要跑的组（含词表、条件、轮次）。
 
     单组：1 组，词表与条件由主试指定；
-    连续四组：条件按 Latin Square（被试编号决定），词表固定 A→B→C→D 与之一一配对，
-    第 1–4 组即第 1–4 轮。与 design.pairings() 的配对表完全一致。
+    连续四组：条件顺序（Latin Square）由操作者输入（如 BADC），词表固定
+    A→B→C→D 与第 1–4 组一一配对，第 1–4 组即第 1–4 轮。
     """
     if mode == "four":
-        order = design.condition_order(subject)
+        seq = normalize_order(order)
+        if seq is None:
+            raise ValueError("连续四组必须给出 A/B/C/D 的排列作为条件顺序（如 BADC）")
         return [
             {"block_index": i + 1, "condition": cond, "word_list": wl,
              "run_index": i + 1}
-            for i, (cond, wl) in enumerate(zip(order, design.word_list_order()))
+            for i, (cond, wl) in enumerate(zip(seq, design.word_list_order()))
         ]
     return [{
         "block_index": 1,
@@ -181,14 +218,20 @@ def run(args):
         print("运行模式必须是 single 或 four。")
         return 1
     speed = args.speed if args.speed is not None else 1.0
-    order = design.condition_order(subject)
 
     if mode == "four":
         if args.word_list or args.condition:
-            print("[提示] 连续四组模式按 Latin Square 自动配对词表与条件，"
-                  "已忽略 --list / --condition。")
-        blocks = plan_blocks(subject, "four")
+            print("[提示] 连续四组模式按主试输入的 Latin Square 顺序排列条件，"
+                  "词表固定按 A→B→C→D 配对，已忽略 --list / --condition。")
+        order_str = normalize_order(getattr(args, "order", None))
+        if order_str is None:
+            print("连续四组模式必须指定四组条件的 Latin Square 顺序："
+                  "交互启动时会询问，命令行请用 --order（如 --order BADC）。")
+            return 1
+        order = list(order_str)
+        blocks = plan_blocks(subject, "four", order=order)
     else:
+        order = design.condition_order(subject)
         condition = (args.condition or "").strip().upper()
         word_list = (args.word_list or "").strip().upper()
         if condition not in ("A", "B", "C", "D"):
@@ -261,6 +304,11 @@ def run(args):
         practice_sets = stimuli.load_practice(BASE / CONFIG["practice"]["list_file"])
         stimuli.check_no_overlap(practice_sets, all_groups)
 
+    try:
+        order_index = [o.upper() for o in CONFIG["design"]["orders"]].index("".join(order))
+    except ValueError:
+        order_index = -1  # 操作者输入的顺序不在预设 4 行 Latin Square 内
+
     meta = {
         "mode": "continuous" if multi else "single-group",
         "condition": first_condition,
@@ -270,7 +318,7 @@ def run(args):
         "blocks": blocks,
         "latin_order": "".join(order),
         "list_order": "".join(design.word_list_order()),
-        "order_index": design.order_index_for(subject),
+        "order_index": order_index,
         "speed": speed,
         "practice_done": do_practice,
         "practice_words": practice_sets,
@@ -306,7 +354,8 @@ def run(args):
                             speed=speed,
                             autopilot=args.autopilot,
                             audio=not args.no_audio,
-                            marks=eeg_client)
+                            marks=eeg_client,
+                            order=order)
         print(f"字体：{exp.font}（{'已找到' if exp.font_ok else '未精确匹配，已回退'}）"
               f"｜窗口 {exp.win.size[0]}x{exp.win.size[1]}")
 
@@ -314,6 +363,9 @@ def run(args):
         exp.key_help()
         if do_practice:
             exp.practice()
+
+        # 静息基线每次实验只采集一次：放在练习结束后、第 1 组指导语之前
+        exp.rest_baseline(blocks[0]["condition"], blocks[0]["block_index"])
 
         for blk in blocks:
             i = blk["block_index"]
@@ -324,7 +376,6 @@ def run(args):
             exp.word_list = wl
             group = all_groups[wl]
             exp.block_intro(cond, i, len(blocks))
-            exp.rest_baseline(cond, i)
 
             enc = design.build_encode_trials(group["targets"], subject, wl)
             rec = design.build_recognition_trials(
@@ -419,8 +470,13 @@ def main(argv=None):
             args.practice = ask_practice()
         else:
             args.practice = bool(CONFIG["practice"]["enabled"])
-    if args.subject is None or (args.mode == "single"
-                                and (args.word_list is None or args.condition is None)):
+    need_order = args.mode == "four" and normalize_order(args.order) is None
+    if need_order and not sys.stdin.isatty():
+        print("连续四组模式必须指定四组条件的 Latin Square 顺序，例如：--order BADC")
+        return 1
+    if args.subject is None or need_order or (args.mode == "single"
+                                              and (args.word_list is None
+                                                   or args.condition is None)):
         args = ask_interactive(args)
     try:
         return run(args)

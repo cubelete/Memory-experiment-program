@@ -437,6 +437,12 @@ class TestBypassOption(unittest.TestCase):
             self.assertIn("已选择绕过采集", out.getvalue())
             self.assertIsNone(seen["marks"])          # 不向采集台发任何标记
             self.assertIn("rest_baseline", seen["calls"])  # 流程照常：静息→编码→保持→再认
+            # 练习结束后先做静息基线，再进入第 1 组指导语与编码
+            calls = seen["calls"]
+            self.assertEqual(calls[:5], ["welcome", "key_help", "practice",
+                                         "rest_baseline", "block_intro"])
+            self.assertLess(calls.index("practice"), calls.index("rest_baseline"))
+            self.assertLess(calls.index("rest_baseline"), calls.index("block_intro"))
             metas = list(Path(td).rglob("*_meta.json"))
             self.assertEqual(len(metas), 1)
             meta = json.loads(metas[0].read_text(encoding="utf-8"))
@@ -465,15 +471,28 @@ class TestContinuousMode(unittest.TestCase):
         with mock.patch("builtins.input", return_value="2"):
             self.assertEqual(main.ask_mode(), "four")
 
-    def test_interactive_four_asks_only_subject(self):
+    def test_interactive_four_asks_subject_and_order(self):
         import main
         args = main.parse_args(["--mode", "four"])
-        with mock.patch("builtins.input", return_value="S07") as fake_input:
+        with mock.patch("builtins.input", side_effect=["S07", "xyz", "b a d c"]) as fake_input:
             args = main.ask_interactive(args)
-        self.assertEqual(fake_input.call_count, 1)
+        self.assertEqual(fake_input.call_count, 3)
         self.assertEqual(args.subject, "S07")
+        self.assertEqual(args.order, "BADC")
         self.assertIsNone(args.word_list)
         self.assertIsNone(args.condition)
+
+    def test_four_mode_noninteractive_requires_order(self):
+        import main
+        with tempfile.TemporaryDirectory() as td:
+            main.CONFIG["paths"]["data"] = td
+            with mock.patch.object(sys, "stdin", io.StringIO("")), \
+                 redirect_stdout(io.StringIO()) as out:
+                code = main.main(["--subject", "S99", "--mode", "four",
+                                  "--no-practice", "--no-eeg"])
+            self.assertEqual(code, 1)
+            self.assertIn("--order", out.getvalue())
+            self.assertEqual(list(Path(td).iterdir()), [])
 
     def _fake_ui(self, seen):
         class AbortExperiment(Exception):
@@ -485,6 +504,7 @@ class TestContinuousMode(unittest.TestCase):
                 self.win = types.SimpleNamespace(size=(1024, 768))
                 self.word_list = kw.get("word_list")
                 seen["word_list_at_init"] = kw.get("word_list")
+                seen["order_at_init"] = kw.get("order")
 
             def __getattr__(self, name):
                 if name in ("welcome", "key_help", "practice", "block_intro",
@@ -512,8 +532,8 @@ class TestContinuousMode(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             main.CONFIG["paths"]["data"] = td
             args = main.parse_args([
-                "--subject", "S99", "--mode", "four", "--no-practice",
-                "--no-eeg", "--windowed", "--speed", "0.2"])
+                "--subject", "S99", "--mode", "four", "--order", "ABCD",
+                "--no-practice", "--no-eeg", "--windowed", "--speed", "0.2"])
             with mock.patch.dict(sys.modules, {"ui": fake_ui}), \
                  redirect_stdout(io.StringIO()) as out:
                 code = main.run(args)
@@ -523,7 +543,11 @@ class TestContinuousMode(unittest.TestCase):
             self.assertEqual(names[:2], ["welcome", "key_help"])
             self.assertEqual(names.count("block_intro"), 4)
             self.assertEqual(names.count("rest"), 3)
-            self.assertEqual(names.count("rest_baseline"), 4)
+            self.assertEqual(names.count("rest_baseline"), 1)  # 整个四组只采一次基线
+            intro_positions = [i for i, n in enumerate(names) if n == "block_intro"]
+            # 不做练习时：按键说明之后、第 1 组指导语之前做基线
+            self.assertEqual(names[:3], ["welcome", "key_help", "rest_baseline"])
+            self.assertEqual(names.index("rest_baseline"), intro_positions[0] - 1)
             self.assertEqual(names.count("encode"), 4)
             self.assertEqual(names.count("retention"), 4)
             self.assertEqual(names.count("recognition"), 4)
@@ -560,6 +584,36 @@ class TestContinuousMode(unittest.TestCase):
             self.assertIn("连续四组", out.getvalue())
             self.assertIn("four_ABCD", metas[0].name)
 
+    def test_four_mode_with_operator_order_badc(self):
+        import main
+        seen = {"calls": []}
+        fake_ui = self._fake_ui(seen)
+        with tempfile.TemporaryDirectory() as td:
+            main.CONFIG["paths"]["data"] = td
+            args = main.parse_args([
+                "--subject", "S99", "--mode", "four", "--order", "BADC",
+                "--no-practice", "--no-eeg", "--windowed", "--speed", "0.2"])
+            with mock.patch.dict(sys.modules, {"ui": fake_ui}), \
+                 redirect_stdout(io.StringIO()):
+                code = main.run(args)
+            self.assertEqual(code, 0)
+            self.assertEqual(seen["order_at_init"], ["B", "A", "D", "C"])
+            calls = [n for n, _, _ in seen["calls"]]
+            self.assertEqual(calls.count("rest_baseline"), 1)
+            self.assertEqual(calls.index("rest_baseline"),
+                             calls.index("block_intro") - 1)
+            metas = list(Path(td).rglob("*_meta.json"))
+            meta = json.loads(metas[0].read_text(encoding="utf-8"))
+            self.assertEqual(meta["latin_order"], "BADC")
+            self.assertEqual(meta["order_index"], -1)
+            self.assertEqual([(b["condition"], b["word_list"]) for b in meta["blocks"]],
+                             [("B", "A"), ("A", "B"), ("D", "C"), ("C", "D")])
+            self.assertIn("four_BADC", metas[0].name)
+            seq = [(n, wl) for n, _, wl in seen["calls"]
+                   if n in ("encode", "retention", "recognition")]
+            self.assertEqual([wl for _, wl in seq],
+                             ["A"] * 3 + ["B"] * 3 + ["C"] * 3 + ["D"] * 3)
+
     def test_four_mode_binds_first_block_only(self):
         import main
         seen = {"calls": []}
@@ -579,8 +633,9 @@ class TestContinuousMode(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 main.CONFIG["paths"]["data"] = td
                 args = main.parse_args([
-                    "--subject", "S99", "--mode", "four", "--no-practice",
-                    "--windowed", "--eeg-http-port", str(port), "--eeg-udp-port", "1"])
+                    "--subject", "S99", "--mode", "four", "--order", "ABCD",
+                    "--no-practice", "--windowed", "--eeg-http-port", str(port),
+                    "--eeg-udp-port", "1"])
                 with mock.patch.dict(sys.modules, {"ui": fake_ui}), \
                      redirect_stdout(io.StringIO()) as out:
                     code = main.run(args)
